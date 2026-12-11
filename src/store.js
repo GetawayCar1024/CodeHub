@@ -45,7 +45,7 @@ export class Store {
           const text = fs.readFileSync(file, 'utf8');
           const parsed = JSON.parse(text);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid configuration object');
-          for (const key of ['users', 'groups', 'contests']) if (key in parsed && !Array.isArray(parsed[key])) throw Error('Invalid ' + key);
+          for (const key of ['users', 'groups', 'contests', 'contestPresets']) if (key in parsed && !Array.isArray(parsed[key])) throw Error('Invalid ' + key);
           data = parsed; this.lastGood = text; recovered = file !== this.file;
           break;
         } catch (error) { if (file.endsWith('.bak')) throw new Error('配置和备份均不可读取，请保留原文件后恢复：' + error.message); }

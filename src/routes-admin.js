@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import { fail, readJson, receiveFile, sendBuffer, sendFile } from './http.js';
 import { allowedFor, changePassword, contestPhase, paginate, sortContests } from './routes-user.js';
-import { hashPassword, isValidName, isValidProblemName, sameName, toMs } from './util.js';
+import { hashPassword, isValidName, sameName, toMs } from './util.js';
+import { earlyEntryMinutes, problemList } from './contest-config.js';
+import { setupContestPresets } from './contest-presets.js';
 import { createZip } from './zip.js';
 import { normalizeUrl } from './lemon.js';
 import { commitContestEdit } from './contest-edit.js';
@@ -337,6 +339,8 @@ export function setupAdminRoutes(router, ctx) {
 
   // ------------------------------------------------------------------ contests
 
+  setupContestPresets(route, ctx, groupIds);
+
   const contestJson = (c) => ({
     id: c.id,
     name: c.name,
@@ -391,8 +395,7 @@ export function setupAdminRoutes(router, ctx) {
       next.endTime = e;
     }
     if (isNew || 'earlyMinutes' in body) {
-      const m = body.earlyMinutes === undefined || body.earlyMinutes === '' ? 30 : Number(body.earlyMinutes);
-      if (!Number.isInteger(m) || m < 0 || m > 7 * 1440) fail(400, '提前进入时间无效');
+      const m = earlyEntryMinutes(body.earlyMinutes);
       if (!isNew && contestPhase(c) === 'ended' && m !== c.earlyMinutes) fail(409, '比赛已结束，时间不能再修改');
       next.earlyMinutes = m;
     }
@@ -411,18 +414,7 @@ export function setupAdminRoutes(router, ctx) {
     const timing = materialTiming(next);
     if ((next.earlyMinutes ?? 30) < timing.downZipReleaseMinutes || timing.downZipReleaseMinutes < timing.passwordReleaseMinutes)
       fail(400, '公开顺序须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（均为开赛前分钟数）');
-    if (isNew || 'problems' in body) {
-      const list = Array.isArray(body.problems) ? body.problems : [];
-      const seen = new Set();
-      next.problems = list.map((x) => {
-        const name = String(x.name ?? '').trim();
-        if (!isValidProblemName(name)) fail(400, `题目名“${name}”无效（字母、数字、_、-）`);
-        if (seen.has(name.toLowerCase())) fail(400, `题目名“${name}”重复`);
-        seen.add(name.toLowerCase());
-        return { name, title: String(x.title ?? '').trim() || name };
-      });
-      if (!next.problems.length) fail(400, '至少需要一道题目');
-    }
+    if (isNew || 'problems' in body) next.problems = problemList(body.problems);
     if (isNew || 'groups' in body) next.groups = groupIds(body.groups || []);
     if (isNew || 'subFolder' in body) {
       next.subFolder = !!body.subFolder;
@@ -500,7 +492,7 @@ export function setupAdminRoutes(router, ctx) {
     const body = await readJson(req);
     await checkLemonLink(c, body);
     const old = structuredClone(c);
-    const renames = commitContestEdit(ctx, c, applyContest(c, body, false), body.problems);
+    const renames = commitContestEdit(ctx, c, applyContest(c, body, false), body.problems, body.preserveSubmittedProblems === true);
     afterChange(c, old, renames);
     return contestJson(c);
   });

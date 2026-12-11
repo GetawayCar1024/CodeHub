@@ -39,7 +39,7 @@ jobs:
         run: node tests/login-layout.mjs
 
       - name: Participation and user exports
-        run: node --test tests/participation.mjs tests/reliability.mjs
+        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs
 
       - name: Shared LemonServer contests and folder names
         run: node --test tests/lemon-sharing.mjs tests/folder-names.mjs
@@ -95,7 +95,7 @@ jobs:
         run: node tests/login-layout.mjs
 
       - name: Participation and user exports
-        run: node --test tests/participation.mjs tests/reliability.mjs
+        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs
 
       - name: Shared LemonServer contests and folder names
         run: node --test tests/lemon-sharing.mjs tests/folder-names.mjs

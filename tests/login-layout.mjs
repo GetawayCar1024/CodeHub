@@ -510,6 +510,84 @@ try {
   assert.ok(Object.keys(contest.folderNumbers).length > 0, 'the numbers of the contestants are stored');
   await wait(`[...document.querySelectorAll('[data-folder]')].some(element => /^te00[1-9]st$/.test(element.textContent))`);
   console.log('PASS custom folder name format with live examples, validation and stored numbers on the board');
+
+  const setField = (selector, value, event = 'input') => evaluate(`(() => {
+    const el=document.querySelector(${JSON.stringify(selector)});
+    el.value=${JSON.stringify(value)}; el.dispatchEvent(new Event(${JSON.stringify(event)},{bubbles:true}));
+  })()`);
+  const editorName = 'input[placeholder^="作为文件夹名"]';
+  const presetSelect = 'select[aria-label="比赛配置预设"]';
+  const remoteNames = ['source-round', 'target-round'];
+  app.ctx.data.settings.lemon = { url: 'http://fixture.invalid', publicUrl: '', apiKey: 'fixture' };
+  app.ctx.lemon.client.call = async (method, endpoint) => {
+    if (method === 'GET' && endpoint === '/api/contests') return { contests: remoteNames.map(name => ({ name })) };
+    return { tasks: [], contestants: [] };
+  };
+  const late = new Date(); late.setDate(late.getDate() + 3); late.setHours(23, 30, 0, 0);
+  const source = await adminApi('POST', '/api/admin/contests', { name: 'ui-preset-source', startTime: +late, endTime: +late + 100 * 60000,
+    earlyMinutes: 10, strict: false, subFolder: true, folderFormat: 'S{id:3}', groups: [cohort.id], problems: [{ name: 'old' }, { name: 'new-alpha' }],
+    downZipReleaseMinutes: 8, passwordReleaseMinutes: 4, downZipPassword: 'source-material', lemon: { contest: 'source-round', interval: 10 } });
+  await evaluate(`location.hash='#/admin/c/${source.id}/edit'`);
+  await wait(`document.querySelector('${editorName}')?.value==='ui-preset-source'`);
+  await setField('.prow input', 'draft-task'); // an unsaved rename: only the new name should enter the preset
+  await evaluate(`document.querySelector('[data-save-preset]').click()`);
+  await setField('.overlay input[aria-label="预设名称"]', '跨日晚场');
+  await evaluate(`document.querySelector('.overlay .modal-foot .primary').click()`);
+  await wait(`!document.querySelector('.overlay') && document.querySelector('.preset-controls [role=status]')?.textContent.includes('已保存预设')`);
+  const [preset] = await adminApi('GET', '/api/admin/contest-presets');
+  assert.equal(preset.name, '跨日晚场');
+  assert.equal(app.ctx.contest(source.id).problems[0].name, 'old', 'saving the draft as a preset must not save its contest');
+  const loadPreset = async () => {
+    await setField(presetSelect, preset.id, 'change');
+    await evaluate(`document.querySelector('[data-load-preset]').click()`);
+    await wait(`document.querySelector('.preset-controls [role=status]')?.textContent.includes('已载入')`);
+  };
+
+  await evaluate(`location.hash='#/admin/new'`);
+  await wait(`document.querySelector('${editorName}')?.value==='' && !!document.querySelector('option[value="target-round"]')`);
+  const targetDay = new Date(late); targetDay.setDate(targetDay.getDate() + 3);
+  const targetDate = await evaluate(`toLocalInput(${+targetDay}).split('T')[0]`);
+  await setField(editorName, 'ui-preset-target');
+  await setField('input[placeholder="留空则同比赛名"]', '目标比赛');
+  await setField('input[type=datetime-local]', targetDate + 'T08:00', 'change');
+  await setField('input[name=downZipPassword]', 'target-material');
+  await setField('input[name=downZipReleaseMinutes]', '2'); await setField('input[name=passwordReleaseMinutes]', '1');
+  await evaluate(`const remoteSelect=document.querySelector('option[value="target-round"]').parentElement;
+    remoteSelect.value='target-round'; remoteSelect.dispatchEvent(new Event('change',{bubbles:true}));
+    const drop=new DataTransfer(); drop.items.add(new File(['PK-preset-target'],'target.zip'));
+    document.querySelector('main').dispatchEvent(new DragEvent('drop',{dataTransfer:drop,bubbles:true,cancelable:true}));`);
+  await loadPreset();
+  assert.equal(app.ctx.contest('ui-preset-target'), undefined, 'loading only changes the unsaved form');
+  assert.equal(await evaluate(`document.querySelector('input[type=datetime-local]').value`), targetDate + 'T23:30');
+  assert.equal(await evaluate('document.querySelector("input[name=earlyMinutes]").value'), '10');
+  assert.equal(await evaluate(`${strictInput}.checked`), false);
+  assert.equal(await evaluate('document.querySelector("input[name=folderFormat]").value'), 'S{id:3}');
+  assert.equal(await evaluate(`document.querySelector('.chip.on')?.textContent`), cohort.name);
+  assert.equal(await evaluate(`remoteSelect.value`), 'target-round');
+  await evaluate(`document.querySelector('.page-head button.primary').click()`);
+  await wait(`location.hash==='#/admin/c/ui-preset-target' && !document.querySelector('[data-load-preset]')`);
+  const target = app.ctx.contest('ui-preset-target');
+  assert.deepEqual([target.startTime, target.endTime], [+targetDay, +targetDay + 100 * 60000]);
+  assert.deepEqual(target.problems.map(p => p.name), ['draft-task', 'new-alpha']);
+  assert.deepEqual([target.strict, target.groups, target.subFolder, target.folderFormat], [false, [cohort.id], true, 'S{id:3}']);
+  assert.deepEqual([target.title, target.downZip.name, target.downZipPassword, target.downZipReleaseMinutes, target.passwordReleaseMinutes,
+    target.lemon.contest, target.lemon.interval], ['目标比赛', 'target.zip', 'target-material', 2, 1, 'target-round', null]);
+  assert.equal(await fs.readFile(app.ctx.downZipFile(target), 'utf8'), 'PK-preset-target');
+
+  const originalTimes = [contest.startTime, contest.endTime, contest.earlyMinutes];
+  const originalProblems = structuredClone(contest.problems), originalSubs = structuredClone(app.ctx.data.submissions[contest.id]);
+  await evaluate(`location.hash='#/admin/c/${contestId}/edit'`);
+  await wait(`document.querySelector('${editorName}')?.value===${JSON.stringify(contestId)}`);
+  await loadPreset();
+  assert.deepEqual(contest.problems, originalProblems, 'loading does not autosave an existing contest either');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.prow')].map(row=>row.querySelector('input').value)`), ['draft-task', 'new-alpha', 'new-beta']);
+  await evaluate(`document.querySelector('.page-head button.primary').click()`);
+  await wait(`location.hash==='#/admin/c/${contestId}' && !document.querySelector('[data-load-preset]')`);
+  assert.deepEqual([contest.startTime, contest.endTime, contest.earlyMinutes], originalTimes);
+  assert.deepEqual(app.ctx.data.submissions[contest.id], originalSubs);
+  assert.equal(await fs.readFile(app.ctx.submissionFile(contest, 'alice', 'new-alpha'), 'utf8'), alphaCode);
+  assert.equal(await fs.readFile(app.ctx.downZipFile(contest), 'utf8'), 'PK-paste');
+  console.log('PASS named contest presets use unsaved form values, keep per-contest materials and links, and protect past submissions');
 } finally {
   if (send) await Promise.race([send('Browser.close').catch(() => {}), delay(500)]);
   socket?.close(); browser.kill(); app.stop();

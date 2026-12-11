@@ -44,8 +44,14 @@ function sameEntry(a, b) {
 // Validated contest settings + their file moves are committed together. All destinations
 // are checked first; staging every source allows swaps and case-only renames on Windows.
 // On an ordinary I/O/save error the moves and in-memory records are rolled back.
-export function commitContestEdit(ctx, contest, next, rows) {
+export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedProblems = false) {
   const renames = problemRenames(contest, next, rows);
+  if (preserveSubmittedProblems) {
+    const retained = new Set([...next.problems.map(p => p.name), ...renames.keys()]);
+    const submissions = Object.values(ctx.data.submissions[contest.id] || {});
+    const removed = contest.problems.find(p => !retained.has(p.name) && submissions.some(s => Object.hasOwn(s, p.name)));
+    if (removed) fail(409, `“${removed.name}”已有提交，载入预设不能移除这道题。请刷新后再载入。`);
+  }
   const folderChanged = contest.name !== next.name;
   const layoutChanged = !!contest.subFolder !== !!next.subFolder;
   const filesChanged = renames.size || layoutChanged;

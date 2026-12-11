@@ -671,14 +671,65 @@ async function renderAdminContests(page = 1) {
   refreshWhenChanged(`/api/admin/contests?page=${page}&pageSize=20`, r);
 }
 
+// The editor owns its draft. Saving a preset only takes a snapshot; loading one fills this form.
+function contestPresetControls(presets, snapshot, apply) {
+  const base = '/api/admin/contest-presets';
+  const notice = h('div', { class: 'section-foot', role: 'status' });
+  const select = h('select', { 'aria-label': '比赛配置预设', onchange: () => { buttons(); notice.textContent = ''; } });
+  let loading = false;
+  const load = h('button', { type: 'button', 'data-load-preset': '', onclick: async () => {
+    const id = select.value;
+    loading = true; buttons();
+    try {
+      const preset = await api('GET', `${base}/${enc(id)}`);
+      if (!select.isConnected || select.value !== id) return;
+      const notes = apply(preset.config);
+      notice.textContent = [`已载入“${preset.name}”，保存比赛后生效。`, ...notes].join(' ');
+    } catch (error) { fail(error); } finally { loading = false; buttons(); }
+  } }, '载入');
+  const save = h('button', { type: 'button', 'data-save-preset': '', onclick: () => {
+    const name = h('input', { type: 'text', class: 'full', maxlength: 64, 'aria-label': '预设名称', placeholder: '例如：提高组晚场' });
+    const dialog = modal('将当前配置存为预设', h('form', { class: 'stack', onsubmit: event => {
+      event.preventDefault(); dialog.el.querySelector('.modal-foot .primary').click();
+    } }, h('label', null, '预设名称', name)), [
+      { label: '取消' }, { label: '保存预设', primary: true, onClick: async () => {
+        if (!name.value.trim()) { toast('请填写预设名称', true); name.focus(); return false; }
+        const item = await api('POST', base, { name: name.value.trim(), config: snapshot() });
+        presets.push(item); refresh(item.id); notice.textContent = `已保存预设“${item.name}”。`;
+      } },
+    ]);
+  } }, '存为预设…');
+  const remove = h('button', { type: 'button', class: 'small plain danger', 'data-delete-preset': '', onclick: async () => {
+    const item = presets.find(p => p.id === select.value);
+    if (!item || !await confirmBox('删除预设', `删除“${item.name}”？已创建的比赛不受影响。`, '删除', true)) return;
+    try {
+      await api('DELETE', `${base}/${enc(item.id)}`);
+      presets = presets.filter(p => p.id !== item.id); refresh(''); notice.textContent = '预设已删除。';
+    } catch (error) { fail(error); }
+  } }, '删除预设');
+  function buttons() { load.disabled = loading || !select.value; remove.disabled = loading || !select.value; }
+  function refresh(selected) {
+    presets.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+    put(select, h('option', { value: '' }, presets.length ? '选择预设' : '暂无预设'), presets.map(p => h('option', { value: p.id }, p.name)));
+    select.value = selected; select.disabled = !presets.length; buttons();
+  }
+  refresh('');
+  return h('div', { class: 'preset-controls' }, h('div', { class: 'group' }, row('预设配置', select, load, save, remove)),
+    h('div', { class: 'section-foot' }, '复用开赛时刻、时长、提前进入、严格模式、题目、分组和存储设置。比赛名、标题、日期、题包和 LemonServer 设置沿用当前比赛。'), notice);
+}
+
 async function renderContestForm(id) {
   id = id == null ? null : enc(id);
-  const [loadedContest, groups, settings] = await Promise.all([
+  const editorHash = location.hash, adminSession = S.signIn;
+  const [loadedContest, groups, settings, presets] = await Promise.all([
     id ? api('GET', '/api/admin/contests/' + id) : null,
     api('GET', '/api/admin/groups'),
     api('GET', '/api/admin/settings'),
+    api('GET', '/api/admin/contest-presets'),
   ]);
+  if (location.hash !== editorHash || S.signIn !== adminSession || !isAdmin()) return;
   let contest = loadedContest, saving = false;
+  let appliedProblemPreset = false;
   const lemonOn = !!(settings.lemon.url && settings.lemon.apiKeySet);
   const t0 = new Date();
   t0.setMinutes(0, 0, 0);
@@ -709,16 +760,20 @@ async function renderContestForm(id) {
   const timeInput = (key) => h('input', { type: 'datetime-local', disabled: timeLocked, min: toLocalInput(Date.now()), value: toLocalInput(f[key]), onchange: (e) => { f[key] = fromLocalInput(e.target.value); } });
   const minuteInput = (key, label) => h('input', { type: 'number', name: key, 'aria-label': label, min: 0, max: 10080, step: 1,
     disabled: timeLocked, value: f[key], oninput: (e) => { f[key] = e.target.value === '' ? '' : Number(e.target.value); } });
+  const startInput = timeInput('startTime'), endInput = timeInput('endTime'), earlyInput = minuteInput('earlyMinutes', '提前进入时间');
+  const strictSwitch = switchEl(f.strict !== false, value => { f.strict = value; });
+  const folderSwitch = switchEl(f.subFolder, value => { f.subFolder = value; });
+  main.appendChild(contestPresetControls(presets, snapshotPreset, applyPreset));
 
   // --- basics
   append(main, h('div', { class: 'section-title' }, '基本'),
     h('div', { class: 'group' },
       row('比赛名', input('name', { placeholder: '作为文件夹名，如 NOIP2026', oninput: (e) => { f.name = e.target.value; } })),
       row('标题', input('title', { placeholder: '留空则同比赛名' })),
-      row('开始时间', timeInput('startTime')),
-      row('结束时间', timeInput('endTime')),
-      row('严格模式', switchEl(f.strict !== false, value => { f.strict = value; })),
-      row('提前进入', minuteInput('earlyMinutes', '提前进入时间'), h('span', { class: 'muted' }, '分钟（开赛前）'))));
+      row('开始时间', startInput),
+      row('结束时间', endInput),
+      row('严格模式', strictSwitch),
+      row('提前进入', earlyInput, h('span', { class: 'muted' }, '分钟（开赛前）'))));
 
   // --- problems
   const plist = h('div', { class: 'problem-rows' });
@@ -889,12 +944,14 @@ async function renderContestForm(id) {
     value: customFolder, oninput: (e) => { customFolder = f.folderFormat = e.target.value; previewFolders(); } });
   const customRow = row('格式', folderInput);
   customRow.classList.toggle('hidden', !!presetFolders[f.folderFormat]);
-  const folderMode = segmented([['{name}', '姓名'], ['{username}', '用户名'], ['custom', '自定义']], presetFolders[f.folderFormat] ? f.folderFormat : 'custom', (v) => {
+  const folderMode = h('div');
+  const renderFolderMode = () => put(folderMode, segmented([['{name}', '姓名'], ['{username}', '用户名'], ['custom', '自定义']], presetFolders[f.folderFormat] ? f.folderFormat : 'custom', (v) => {
     f.folderFormat = v === 'custom' ? customFolder : v;
     customRow.classList.toggle('hidden', v !== 'custom');
     if (v === 'custom') folderInput.focus();
     previewFolders();
-  });
+  }));
+  renderFolderMode();
   let previewTimer, previewSerial = 0;
   // Example names and whether the digits suffice, from the server (it also gives the numbers). Only while
   // this editor is shown, and an expired session never redirects from here: a late answer must not sign
@@ -913,11 +970,11 @@ async function renderContestForm(id) {
         r.capacity ? h('span', { class: 'muted' }, `最多 ${r.capacity} 个编号，可参赛 ${r.eligible} 人`) : null,
         r.error ? h('span', { class: 'danger-text' }, r.error) : null,
         renamed && !r.error ? h('span', { class: 'warn-text' }, '保存后 LemonServer 上已同步的文件夹会改用新名称，需要重新评测') : null);
-    }, 200);
+    }, delay);
   };
   append(main, h('div', { class: 'section-title' }, '存储'),
     h('div', { class: 'group' },
-      row('子文件夹', switchEl(f.subFolder, (v) => { f.subFolder = v; })),
+      row('子文件夹', folderSwitch),
       row('文件夹名', folderMode),
       customRow,
       row('示例', folderExamples)),
@@ -925,6 +982,51 @@ async function renderContestForm(id) {
       '文件夹名用于导出代码和同步到 LemonServer，自定义可用 ', h('code', null, '{name}'), '、', h('code', null, '{username}'), '、',
       h('code', null, '{id:3}'), '（三位编号，按参赛顺序分配并保存）。'));
   previewFolders(0);
+
+  function snapshotPreset() {
+    if (!startInput.value || !endInput.value) throw Error('请先填写开始和结束时间');
+    return { startClock: startInput.value.slice(11, 16), durationMinutes: Math.round((fromLocalInput(endInput.value) - fromLocalInput(startInput.value)) / 60000),
+      earlyMinutes: f.earlyMinutes, strict: f.strict !== false, problems: f.problems.filter(p => p.name || p.title).map(({ name, title }) => ({ name, title })),
+      groups: [...f.groups], subFolder: f.subFolder, folderFormat: f.folderFormat };
+  }
+
+  function applyPreset(cfg) {
+    if (saving) throw Error('比赛正在保存，请稍后载入预设');
+    if (cfg.groups.some(id => !groups.some(g => g.id === id))) throw Error('参赛分组已变化，请刷新页面后重试');
+    const notes = [];
+    if (timeLocked || (contest && now() >= contest.startTime)) notes.push('比赛已开赛，保留原时间设置。');
+    else {
+      if (!startInput.value) throw Error('请先选择本场比赛的开始日期');
+      const start = fromLocalInput(startInput.value.split('T')[0] + 'T' + cfg.startClock);
+      const end = start + cfg.durationMinutes * 60000;
+      if (!Number.isFinite(new Date(end).getTime())) throw Error('载入后结束时间无效，请检查开始日期');
+      f.startTime = start; f.endTime = end; f.earlyMinutes = cfg.earlyMinutes;
+      startInput.value = toLocalInput(start); endInput.value = toLocalInput(end); earlyInput.value = f.earlyMinutes;
+      if (start < Math.floor(now() / 60000) * 60000) notes.push('该日期的开赛时刻已过，请调整日期。');
+      if (f.earlyMinutes < f.downZipReleaseMinutes) notes.push('请在保存前调整提前进入或题包公开时间，使公开时间不早于允许进入的时间。');
+    }
+    if (cfg.problems.length) {
+      appliedProblemPreset = true;
+      // Rename hints from the source contest would misattribute submissions. Match only target names.
+      const originals = contest?.problems || [], key = p => p.name.toLowerCase();
+      f.problems = cfg.problems.map(p => ({ name: p.name, title: p.title === p.name ? '' : p.title,
+        previousName: originals.find(old => key(old) === key(p))?.name ?? null }));
+      if (contest?.hasSubmissions) {
+        const names = new Set(f.problems.map(key));
+        const keep = originals.filter(p => !names.has(key(p)));
+        f.problems.push(...keep.map(p => ({ name: p.name, title: p.title === p.name ? '' : p.title, previousName: p.name })));
+        if (keep.length) notes.push('本场已有提交，已保留预设以外的原题目。');
+      }
+      renderProblems();
+    }
+    f.strict = cfg.strict; strictSwitch.querySelector('input').checked = f.strict;
+    f.groups = [...cfg.groups]; renderGroups();
+    f.subFolder = cfg.subFolder; folderSwitch.querySelector('input').checked = f.subFolder;
+    f.folderFormat = cfg.folderFormat; customFolder = presetFolders[f.folderFormat] ? '' : f.folderFormat;
+    folderInput.value = customFolder; customRow.classList.toggle('hidden', !!presetFolders[f.folderFormat]);
+    renderFolderMode(); previewFolders(0);
+    return notes;
+  }
 
   // --- LemonServer
   if (lemonOn || f.lemon.contest) {
@@ -1009,6 +1111,7 @@ async function renderContestForm(id) {
     const body = {
       name: (f.name || '').trim(), title: f.title, startTime: f.startTime, endTime: f.endTime,
       earlyMinutes: f.earlyMinutes, problems: f.problems.filter((p) => p.name || p.title), groups: f.groups,
+      ...(contest && appliedProblemPreset ? { preserveSubmittedProblems: true } : {}),
       downZipReleaseMinutes: f.downZipReleaseMinutes, passwordReleaseMinutes: f.passwordReleaseMinutes,
       subFolder: f.subFolder, folderFormat: f.folderFormat, strict: f.strict !== false, downZipPassword: f.downZipPassword, lemon: { contest: f.lemon.contest || '', interval: f.lemon.interval },
     };
