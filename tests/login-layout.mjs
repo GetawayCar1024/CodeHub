@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
 import { contestFolders } from '../src/folder-names.js';
+import { createZip } from '../src/zip.js';
 
 const browserPath = process.env.CHROME_BIN || [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -461,18 +462,27 @@ try {
   await wait('!!document.querySelector(".user-btn")');
   await adminApi('POST', '/api/admin/users/import', { text: 'export-a,password,甲,导出一组\nexport-b,password,乙,导出二组' });
   await evaluate(`location.hash='#/admin/users'`); await wait('!!document.querySelector("[data-export-users]")');
+  await evaluate(`window.clickLink=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(!this.download)return window.clickLink.call(this);}`);
   const exportUser = app.ctx.data.users.find(item => item.username === 'export-a');
   const exportGroup = app.ctx.data.groups.find(item => item.name === '导出二组');
-  await evaluate(`(()=>{const row=[...document.querySelectorAll('tbody tr')].find(row=>row.textContent.includes('export-a'));row.querySelector('input').click();const filter=document.querySelector('.toolbar select');filter.value=${JSON.stringify(String(exportGroup.id))};filter.dispatchEvent(new Event('change'));HTMLAnchorElement.prototype.click=function(){window.exportedUserUrl=this.href;};document.querySelector('[data-export-users]').click();})()`);
+  await evaluate(`(()=>{const row=[...document.querySelectorAll('tbody tr')].find(row=>row.textContent.includes('export-a'));row.querySelector('input').click();const filter=document.querySelector('.toolbar select');filter.value=${JSON.stringify(String(exportGroup.id))};filter.dispatchEvent(new Event('change'));const oldFetch=window.fetch;window.fetch=(url,...args)=>{if(String(url).includes('/users/export'))window.exportedUserUrl=new URL(url,location.href).href;return oldFetch(url,...args);};document.querySelector('[data-export-users]').click();})()`);
   await wait('!!document.querySelector("select[aria-label=导出文件类型]")');
   await evaluate(`document.querySelector('select[aria-label=导出文件类型]').value='json';[...document.querySelectorAll('.overlay button')].find(button=>button.textContent==='下载').click()`);
   let exported = new URL(await evaluate('window.exportedUserUrl'));
   assert.equal(exported.searchParams.get('ids'), String(exportUser.id)); assert.equal(exported.searchParams.get('format'), 'json'); assert.equal(exported.searchParams.get('group'), null);
-  await evaluate(`[...document.querySelectorAll('.bulkbar button')].find(button=>button.textContent==='取消选择').click();document.querySelector('[data-export-users]').click()`);
+  await wait(`!document.querySelector('.bulkbar') && !document.querySelector('.overlay')`);
+  await evaluate(`document.querySelector('[data-export-users]').click()`);
   await wait('!!document.querySelector("select[aria-label=导出文件类型]")');
   await evaluate(`[...document.querySelectorAll('.overlay button')].find(button=>button.textContent==='下载').click()`);
   exported = new URL(await evaluate('window.exportedUserUrl'));
   assert.equal(exported.searchParams.get('group'), String(exportGroup.id)); assert.equal(exported.searchParams.get('ids'), null);
+  await wait(`!document.querySelector('.overlay')`);
+  await evaluate(`document.querySelector('tbody input[type=checkbox]').click();[...document.querySelectorAll('.bulkbar button')].find(b=>b.textContent==='加入分组').click();`);
+  await evaluate(`document.querySelector('.overlay .chip').click();const userFetch=window.fetch;window.fetch=(url,...args)=>{if(url==='/api/admin/users/batch'){window.fetch=userFetch;return Promise.resolve(new Response('{"error":"fixture"}',{status:503,headers:{'Content-Type':'application/json'}}))}return userFetch(url,...args)};document.querySelector('.overlay .modal-foot .primary').click();`);
+  await wait(`document.querySelector('.toasts')?.textContent.includes('fixture') && !!document.querySelector('.bulkbar')`);
+  await evaluate(`document.querySelector('.overlay .modal-foot .primary').click()`);
+  await wait(`!document.querySelector('.overlay') && !document.querySelector('.bulkbar') && !document.querySelector('tbody input:checked')`);
+  console.log('PASS completed batch operations clear users; failed operations keep the selection for retry');
   await evaluate(`location.hash='#/admin/c/${contestId}/edit'`); await wait('document.querySelectorAll(".prow").length===2');
   assert.equal(await evaluate(`(()=>{const row=[...document.querySelectorAll('.row')].find(row=>row.querySelector('.label')?.textContent==='子文件夹');return row.querySelector('input').disabled;})()`), false);
   console.log('PASS user export selection/group precedence, format picker and editable submission layout');
@@ -588,6 +598,57 @@ try {
   assert.equal(await fs.readFile(app.ctx.submissionFile(contest, 'alice', 'new-alpha'), 'utf8'), alphaCode);
   assert.equal(await fs.readFile(app.ctx.downZipFile(contest), 'utf8'), 'PK-paste');
   console.log('PASS named contest presets use unsaved form values, keep per-contest materials and links, and protect past submissions');
+
+  app.ctx.lemon.client.call = async (method, endpoint) => {
+    assert.equal(method, 'GET', 'archiving, importing and reading statistics are read-only on the judge');
+    const names = ['archived-A','archived-B'];
+    if (endpoint === '/api/contests') return { contests: names.map(name => ({ name, archived: true })) };
+    const score = endpoint.endsWith('archived-A') ? 40 : 80;
+    return { name: endpoint.split('/').at(-1), archived: true, tasks: [{ sourceFileName: 'sum', totalScore: 100 }],
+      contestants: [{ name:'alice', totalScore:score, tasks:[{ judged:true, score }] }, { name:'export-a', totalScore:0, tasks:[{ judged:true, score:0 }] }] };
+  };
+  const clickText = (selector, text) => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(el=>el.textContent===${JSON.stringify(text)}).click()`);
+  await evaluate(`location.hash='#/admin/new'`); await wait(`!!document.querySelector('${editorName}')`);
+  await clickText('button', '管理标签…');
+  await setField('input[aria-label=新标签名]', '练习'); await clickText('.overlay button', '添加标签');
+  await wait(`!![...document.querySelectorAll('.overlay button')].find(b=>b.textContent==='改名')`);
+  await clickText('.overlay button','改名'); await setField('input[aria-label=标签名称]', '夜练');
+  await clickText('.overlay:last-child .modal-foot button', '保存'); await wait(`!document.querySelector('input[aria-label=标签名称]')`);
+  await clickText('.overlay button','完成'); await clickText('button.chip','夜练');
+  const tag = app.ctx.data.contestTags.find(t => t.name === '夜练');
+  await setField(editorName, 'ui-archive-a'); await setField('input[placeholder="留空则同比赛名"]', '校队 A');
+  await setField('.prow input', 'sum');
+  await setField('input[type=datetime-local]', '2020-03-03T08:00', 'change');
+  await evaluate(`const editTimes=document.querySelectorAll('input[type=datetime-local]');editTimes[1].value='2020-03-03T12:00';editTimes[1].dispatchEvent(new Event('change'));`);
+  await wait(`!!document.querySelector('option[value="archived-A"]')`);
+  await evaluate(`const choice=document.querySelector('option[value="archived-A"]').parentElement;choice.value='archived-A';choice.dispatchEvent(new Event('change'));document.querySelector('.page-head .primary').click()`);
+  await wait(`!!document.querySelector('[data-archive-import]')`);
+  const archive = app.ctx.contest('ui-archive-a');
+  assert.equal(archive.lemon.readOnly, true); assert.deepEqual(archive.tags,[tag.id]);
+  assert.equal(await evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='立即评测')`), false);
+  const uploaded = createZip([{ name:'alice/sum.cpp', data:Buffer.from('// actual archive') },{ name:'missing/sum.cpp', data:Buffer.from('// unmatched') }]);
+  await evaluate(`document.querySelector('[data-archive-import]').click();const uploads=new DataTransfer();uploads.items.add(new File([Uint8Array.from(atob('${uploaded.toString('base64')}'),ch=>ch.charCodeAt(0))],'sources.zip'));document.querySelector('.overlay input[type=file]').files=uploads.files;`);
+  await clickText('.overlay .modal-foot button','导入');
+  await wait(`document.querySelector('.overlay [role=status]')?.textContent.includes('匹配成功 1 人，失败 1 个选手目录')`);
+  assert.equal(await fs.readFile(app.ctx.submissionFile(archive,'alice','sum'),'utf8'),'// actual archive');
+  await clickText('.overlay .modal-foot button','关闭');
+  await adminApi('POST','/api/admin/contests', { name:'ui-archive-b', title:'校队 B', startTime:archive.startTime, endTime:archive.endTime,
+    problems:archive.problems, tags:[tag.id], lemon:{ contest:'archived-B' } });
+  await evaluate(`location.hash='#/admin'`); await wait(`!!document.querySelector('select[aria-label=按标签筛选] option[value="${tag.id}"]')`);
+  await setField('input[aria-label=搜索比赛]','archive 校队'); await setField('select[aria-label=按标签筛选]',tag.id,'change');
+  await setField('select[aria-label="按 LemonServer 关联筛选"]','yes','change');
+  await wait(`document.querySelectorAll('.contest-list [data-contest]').length===2`);
+  await evaluate(`document.querySelector('.toolbar label.check input').click();document.querySelector('[data-statistics]').click()`);
+  await wait(`document.querySelectorAll('.score-report tbody tr').length===2`);
+  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`),'alice');
+  await evaluate(`document.querySelector('[data-stat-sort=standard]').click()`);
+  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`),'export-a');
+  await setField('select[aria-label=标准分算法]','percent','change');
+  await evaluate(`const makeUrl=URL.createObjectURL.bind(URL);URL.createObjectURL=blob=>{window.csvContents=blob.text();return makeUrl(blob)};document.querySelector('[data-export-statistics]').click()`);
+  await wait(`!!window.csvContents`);
+  const text = await evaluate('window.csvContents');
+  assert.match(text,/ui-archive-a 标准分/); assert.match(text.split('\r\n')[1],/^export-a,/);
+  console.log('PASS create and tag an archive, link an archived judge, import ZIP, combine search filters, sort and export the selected contests');
 } finally {
   if (send) await Promise.race([send('Browser.close').catch(() => {}), delay(500)]);
   socket?.close(); browser.kill(); app.stop();

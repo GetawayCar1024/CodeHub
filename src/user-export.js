@@ -1,4 +1,6 @@
 import { fail } from './http.js';
+import { tableText } from '../public/table-text.js';
+export { tableText };
 
 // The same columns as the import format, so an exported file can be imported again. Passwords are
 // never exported: the column stays empty (an existing user keeps their password when overwritten).
@@ -29,17 +31,6 @@ export function exportUsers(data, query) {
   const lines = [USER_COLUMNS, ...rows.map(user => [user.username, '', user.realName, user.groups.join(';')])];
   return { body: tableText(lines, format === 'csv' ? ',' : '\t'), name: 'users.' + format,
     mime: format === 'csv' ? 'text/csv; charset=utf-8' : format === 'tsv' ? 'text/tab-separated-values; charset=utf-8' : 'text/plain; charset=utf-8' };
-}
-
-// Spreadsheet-safe text: formula-like cells are guarded, and the BOM makes Excel read UTF-8.
-export function tableText(lines, delimiter = ',') {
-  const cell = value => {
-    let text = String(value ?? '');
-    if (/^\s*[=+@-]/.test(text) || /^[\t\r]/.test(text)) text = "'" + text;
-    // the import also accepts "，" and ";" inside group lists, so quote whatever could split a cell
-    return /["\r\n,，\t]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
-  };
-  return '\uFEFF' + lines.map(row => row.map(cell).join(delimiter)).join('\r\n');
 }
 
 // Rows of cells. Quoted cells may contain delimiters, quotes ("") and line breaks. A file whose first

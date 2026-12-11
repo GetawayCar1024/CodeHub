@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { fail, readJson, receiveFile, sendBuffer, sendFile } from './http.js';
+import { fail, readBody, readJson, receiveFile, sendBuffer, sendFile } from './http.js';
 import { allowedFor, changePassword, contestPhase, paginate, sortContests } from './routes-user.js';
 import { hashPassword, isValidName, sameName, toMs } from './util.js';
 import { earlyEntryMinutes, problemList } from './contest-config.js';
@@ -10,7 +10,11 @@ import { createZip } from './zip.js';
 import { normalizeUrl } from './lemon.js';
 import { commitContestEdit } from './contest-edit.js';
 import { materialTiming } from './contest-materials.js';
-import { contestantEnd, extraMinutes, lastEnd } from './contest-time.js';
+import { contestantEnd, extraMinutes, isArchive, lastEnd } from './contest-time.js';
+import { searchContests, setupContestTags, tagIds } from './contest-catalog.js';
+import { importArchiveCode } from './archive-import.js';
+import { contestStatistics, scoreOf } from './contest-statistics.js';
+import { matchResults } from './contest-accounts.js';
 import { joinedAt } from './participation.js';
 import { exportUsers, parseUserRows, tableText } from './user-export.js';
 import { contestNameValid } from './contest-identity.js';
@@ -157,10 +161,10 @@ export function setupAdminRoutes(router, ctx) {
   });
 
 
-  // Archived LemonServer contests are read-only (no uploads or judging): they cannot be linked.
-  route('GET', '/api/admin/lemon/contests', async () => {
+  route('GET', '/api/admin/lemon/contests', async req => {
     const list = await lemonCall('GET', '/api/contests');
-    return list.contests.filter((x) => !x.archived).map((x) => ({ name: x.name, title: x.title, tasks: x.tasks }));
+    return list.contests.filter(x => !x.archived || req.query.get('archives') === '1')
+      .map(x => ({ name: x.name, title: x.title, tasks: x.tasks, archived: !!x.archived }));
   });
 
   route('POST', '/api/admin/lemon/contests', async (req) => {
@@ -181,12 +185,11 @@ export function setupAdminRoutes(router, ctx) {
     };
   });
 
-  // Before linking a contest to another LemonServer contest: it must exist and must not be archived.
-  const checkLemonLink = async (c, body) => {
-    const name = String(body.lemon?.contest ?? '').trim();
-    if (!('lemon' in body) || !name || name === (c?.lemon?.contest || '') || !ctx.lemon.client.configured()) return;
+  const checkLemonLink = async (c, next) => {
+    const name = next.lemon?.contest;
+    if (!name || name === c?.lemon?.contest) return;
     const remote = await lemonCall('GET', ctx.lemon.client.contestPath(name));
-    if (remote?.archived) fail(409, `LemonServer 比赛“${name}”已存档，不能关联`);
+    if (remote?.archived && !isArchive(next)) fail(409, `LemonServer 比赛“${name}”已存档，仅能关联到存档比赛`);
   };
 
   // ------------------------------------------------------------------ groups
@@ -340,6 +343,7 @@ export function setupAdminRoutes(router, ctx) {
   // ------------------------------------------------------------------ contests
 
   setupContestPresets(route, ctx, groupIds);
+  setupContestTags(route, ctx);
 
   const contestJson = (c) => ({
     id: c.id,
@@ -352,6 +356,8 @@ export function setupAdminRoutes(router, ctx) {
     ...materialTiming(c),
     problems: c.problems,
     groups: c.groups,
+    tags: c.tags || [],
+    archived: isArchive(c),
     subFolder: !!c.subFolder,
     folderFormat: c.folderFormat ?? LEGACY_FOLDER_FORMAT,
     strict: c.strict !== false,
@@ -384,19 +390,21 @@ export function setupAdminRoutes(router, ctx) {
       const e = toMs(body.endTime ?? c.endTime);
       if (!Number.isFinite(s) || !Number.isFinite(e)) fail(400, '请设置开始和结束时间');
       if (e <= s) fail(400, '结束时间须晚于开始时间');
-      // once a contest has ended its time is fixed
-      if (!isNew && contestPhase(c) === 'ended' && (s !== c.startTime || e !== c.endTime))
-        fail(409, '比赛已结束，时间不能再修改');
-      // a time that is set or changed cannot be in the past (the form has minute precision)
-      const minute = Math.floor(Date.now() / 60000) * 60000;
-      if ((isNew || s !== c.startTime) && s < minute) fail(400, '开始时间不能早于当前时间');
-      if ((isNew || e !== c.endTime) && e < minute) fail(400, '结束时间不能早于当前时间');
+      const now = Date.now(), minute = Math.floor(now / 60000) * 60000;
+      if (!isNew && isArchive(c, now)) {
+        if (e >= now && e !== c.endTime) fail(409, '存档比赛的起止时间必须在过去');
+        if ((s !== c.startTime || e !== c.endTime) && Math.max(lastEnd(c, data.users), lastEnd({ ...c, endTime: e }, data.users)) > now)
+          fail(409, '不能让存档比赛的选手延时跨过当前时间');
+      } else if (e >= now) {
+        if ((isNew || s !== c.startTime) && s < minute) fail(400, '开始时间不能早于当前时间');
+      } else if (!isNew && lastEnd(c, data.users) > c.endTime && lastEnd(c, data.users) > now) {
+        fail(409, '还有选手延时未结束，不能转为存档比赛');
+      }
       next.startTime = s;
       next.endTime = e;
     }
     if (isNew || 'earlyMinutes' in body) {
       const m = earlyEntryMinutes(body.earlyMinutes);
-      if (!isNew && contestPhase(c) === 'ended' && m !== c.earlyMinutes) fail(409, '比赛已结束，时间不能再修改');
       next.earlyMinutes = m;
     }
     for (const [key, label, fallback] of [
@@ -408,7 +416,6 @@ export function setupAdminRoutes(router, ctx) {
       if (typeof value !== 'number' && typeof value !== 'string') fail(400, `${label}须为开赛前的非负整数分钟数`);
       const minutes = Number(value);
       if (!Number.isInteger(minutes) || minutes < 0 || minutes > 7 * 1440) fail(400, `${label}须为 0–10080 分钟`);
-      if (!isNew && contestPhase(c) === 'ended' && minutes !== materialTiming(c)[key]) fail(409, '比赛已结束，时间不能再修改');
       next[key] = minutes;
     }
     const timing = materialTiming(next);
@@ -416,6 +423,7 @@ export function setupAdminRoutes(router, ctx) {
       fail(400, '公开顺序须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（均为开赛前分钟数）');
     if (isNew || 'problems' in body) next.problems = problemList(body.problems);
     if (isNew || 'groups' in body) next.groups = groupIds(body.groups || []);
+    if (isNew || 'tags' in body) next.tags = tagIds(data, body.tags ?? []);
     if (isNew || 'subFolder' in body) {
       next.subFolder = !!body.subFolder;
     }
@@ -433,15 +441,24 @@ export function setupAdminRoutes(router, ctx) {
       const l = body.lemon || {};
       const lc = String(l.contest ?? '').trim();
       if (lc && !isValidName(lc, 128)) fail(400, 'LemonServer 比赛名无效');
-      if (lc && !ctx.lemon.client.configured()) fail(400, '请先在设置中接入 LemonServer');
+      if (lc && lc !== c.lemon?.contest && !ctx.lemon.client.configured()) fail(400, '请先在设置中接入 LemonServer');
       let interval = l.interval === undefined || l.interval === null || l.interval === '' ? null : Number(l.interval);
       if (interval !== null && (!Number.isInteger(interval) || interval < 0 || interval > 1440)) fail(400, '评测周期应为 0–1440 分钟');
       next.lemon = { contest: lc, interval };
     }
+    if (!isNew && isArchive(c) && lastEnd(c, data.users) <= Date.now() && lastEnd(next, data.users) > Date.now())
+      fail(409, '存档比赛不能重新开放选手延时');
+    if (next.lemon?.contest && (c.lemon?.readOnly || (isArchive(next) && (c.lemon?.contest !== next.lemon.contest || lastEnd(next, data.users) <= Date.now()))))
+      next.lemon = { ...next.lemon, readOnly: true };
     return next;
   };
 
   const afterChange = (c, old, renames = new Map()) => {
+    if (c.lemon?.readOnly || (!c.lemon?.contest && old?.lemon?.contest)) {
+      const rt = ctx.lemon.rt(c);
+      rt.remote = null; rt.pending = false; rt.needTasks = false;
+      return;
+    }
     if (!old || (old.lemon?.contest || '') !== (c.lemon?.contest || '')) {
       if (c.lemon?.contest) ctx.lemon.relink(c);
     } else if (c.lemon?.contest) {
@@ -463,7 +480,7 @@ export function setupAdminRoutes(router, ctx) {
 
   // ?page=1&pageSize=20, ordered by sortContests()
   route('GET', '/api/admin/contests', (req) => {
-    const { items, ...pageInfo } = paginate(req, sortContests(data.contests));
+    const { items, ...pageInfo } = paginate(req, sortContests(searchContests(data.contests, data, req.query)));
     const contests = items.map((c) => ({
       ...contestJson(c),
       submissions: Object.values(data.submissions[c.id] || {}).reduce((n, s) => n + Object.keys(s).length, 0),
@@ -474,7 +491,8 @@ export function setupAdminRoutes(router, ctx) {
   route('POST', '/api/admin/contests', async (req) => {
     const body = await readJson(req);
     const c = applyContest({ id: 0 }, body, true);
-    await checkLemonLink(null, body);
+    await checkLemonLink(null, c);
+    if (ctx.contest(c.name)) fail(409, '比赛名已存在');
     c.id = c.name;
     c.downZip = null;
     c.createdAt = Date.now();
@@ -490,7 +508,10 @@ export function setupAdminRoutes(router, ctx) {
   route('PUT', '/api/admin/contests/:id', async (req, res, p) => {
     const c = getContest(p.id);
     const body = await readJson(req);
-    await checkLemonLink(c, body);
+    if (body.lemon?.contest && String(body.lemon.contest).trim() !== c.lemon?.contest) {
+      await checkLemonLink(c, applyContest(c, body, false));
+      if (ctx.contest(p.id) !== c) fail(409, '比赛已变化，请刷新重试');
+    }
     const old = structuredClone(c);
     const renames = commitContestEdit(ctx, c, applyContest(c, body, false), body.problems, body.preserveSubmittedProblems === true);
     afterChange(c, old, renames);
@@ -540,6 +561,17 @@ export function setupAdminRoutes(router, ctx) {
     sendFile(res, ctx.downZipFile(c), { name: c.downZip.name, mime: 'application/zip' });
   });
 
+  route('POST', '/api/admin/contests/:id/archive-code', async (req, res, p) => {
+    const zip = await readBody(req, 64 << 20);
+    return importArchiveCode(ctx, getContest(p.id), zip);
+  });
+
+  route('POST', '/api/admin/contest-statistics', async req => {
+    const { ids } = await readJson(req);
+    if (!Array.isArray(ids) || !ids.length || ids.length > 200 || ids.some(id => typeof id !== 'string')) fail(400, '请选择 1–200 场已关联的比赛');
+    return contestStatistics(ctx, [...new Set(ids.map(getContest))]);
+  });
+
   route('DELETE', '/api/admin/contests/:id/downzip', (req, res, p) => {
     const c = getContest(p.id);
     fs.rmSync(ctx.downZipFile(c), { force: true });
@@ -556,6 +588,7 @@ export function setupAdminRoutes(router, ctx) {
     const lemon = await ctx.lemon.status(c);
     const remote = lemon.linked ? ctx.lemon.rt(c).remote : null;
     const remoteMap = new Map((remote?.contestants || []).map((x) => [x.name, x]));
+    const archiveScores = remote && isArchive(c) ? matchResults(data, c, remote.contestants || []) : null;
     const taskIndex = new Map((remote?.tasks || []).map((t, i) => [t.sourceFileName, i]));
     const pending = lemon.linked ? ctx.lemon.pendingOf(c) : {};
     const folders = foldersOf(c);
@@ -565,7 +598,7 @@ export function setupAdminRoutes(router, ctx) {
     users.sort((a, b) => collator.compare(a.username, b.username));
     const rows = users.map((u) => {
       const folder = folders.names.get(String(u.id)) ?? null;
-      const ct = remoteMap.get(uploaded[u.id] ?? folder ?? u.username);
+      const ct = archiveScores ? archiveScores.get(u) : remoteMap.get(uploaded[u.id] ?? folder ?? u.username);
       const cells = {};
       let total = null;
       for (const pr of c.problems) {
@@ -577,12 +610,13 @@ export function setupAdminRoutes(router, ctx) {
         if (judged) total = (total ?? 0) + t.score;
         cells[pr.name] = {
           ...s,
-          synced: lemon.linked ? !pending[u.id + '|' + pr.name] : null,
+          synced: lemon.linked && !archiveScores ? !pending[u.id + '|' + pr.name] : null,
           judged: remote ? !!t?.judged : null,
           score: judged ? t.score : null,
           compileState: judged ? t.compileState ?? 0 : null,
         };
       }
+      if (archiveScores && ct) total = scoreOf(ct);
       return { id: u.id, username: u.username, realName: u.realName, groups: u.groups || [], cells, total, finishedAt: data.finished[c.id]?.[u.id] ?? null,
         joinedAt: joinedAt(data, c, u.id), folder, folderError: folders.errors.get(String(u.id)) ?? null,
         extraMinutes: extraMinutes(c, u.id), endTime: contestantEnd(c, u.id),
@@ -707,6 +741,7 @@ export function setupAdminRoutes(router, ctx) {
   route('POST', '/api/admin/contests/:id/lemon/judge', (req, res, p) => {
     const c = getContest(p.id);
     if (!ctx.lemon.linked(c)) fail(400, '未关联 LemonServer 比赛');
+    if (isArchive(c) || !ctx.lemon.canSync(c)) fail(409, '存档关联只读，不能启动评测');
     if (ctx.lemon.rt(c).busy) fail(409, '上一次任务尚未完成');
     ctx.lemon.runTask(c, 'manual');
     return { ok: true };
@@ -715,6 +750,7 @@ export function setupAdminRoutes(router, ctx) {
   route('POST', '/api/admin/contests/:id/lemon/resync', async (req, res, p) => {
     const c = getContest(p.id);
     if (!ctx.lemon.linked(c)) fail(400, '未关联 LemonServer 比赛');
+    if (isArchive(c) || !ctx.lemon.canSync(c)) fail(409, '存档关联只读，不能重新同步');
     ctx.lemon.markAllPending(c);
     ctx.lemon.rt(c).needTasks = true;
     try {

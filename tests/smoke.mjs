@@ -74,7 +74,7 @@ async function waitFor(what, fn, timeout = 60000) {
 try {
   const admin = client();
   const st = await admin('GET', '/api/status');
-  assert.equal(st.version, '0.1.16');
+  assert.equal(st.version, '0.1.17');
   assert.equal(st.user, null);
 
   step('admin login, CSRF header');
@@ -185,7 +185,7 @@ try {
   setTimes(A.id, Date.now() - 10 * 60000, Date.now() + 120000); // as if it had started 10 minutes ago
   // a running contest keeps its (past) start time; the end can be moved, but not into the past
   await admin('PUT', '/api/admin/contests/' + A.id, { startTime: app.ctx.contest(A.id).startTime, endTime: Date.now() + 120000 });
-  assert.equal((await admin('PUT', '/api/admin/contests/' + A.id, { endTime: Date.now() - 5 * 60000 }, { expect: 400 })).error, '结束时间不能早于当前时间');
+  assert.equal((await admin('PUT', '/api/admin/contests/' + A.id, { endTime: Date.now() - 15 * 60000 }, { expect: 400 })).error, '结束时间须晚于开始时间');
   cd = await u1('GET', '/api/contests/' + A.id);
   assert.equal(cd.phase, 'running');
   assert.equal(cd.password, '456');
@@ -310,8 +310,8 @@ try {
   {
     const ended = app.ctx.contest(A.id);
     await admin('PUT', '/api/admin/contests/' + A.id, { endTime: ended.endTime + 60000 }, { expect: 409 });
-    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime - 60000 }, { expect: 409 });
-    await admin('PUT', '/api/admin/contests/' + A.id, { earlyMinutes: 10 }, { expect: 409 });
+    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime - 60000 });
+    await admin('PUT', '/api/admin/contests/' + A.id, { earlyMinutes: 10, downZipReleaseMinutes: 10 });
     await admin('PUT', '/api/admin/contests/' + A.id, { earlyMinutes: ended.earlyMinutes });
     await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime, endTime: ended.endTime });
   }
@@ -326,36 +326,22 @@ try {
   Object.assign(A, await admin('PUT', '/api/admin/contests/' + A.id, { name: '测试赛2' }));
   assert.ok(fs.existsSync(path.join(dataDir, 'submissions', '测试赛2', 'SC-00001', 'aplusb.cpp')));
   if (LEMON) {
-    step('renamed files re-sync; post-contest judging still uses only unjudged code');
+    step('archive edits and statistics preserve original LemonServer files and results');
     const C = '/api/contests/' + lemonContest;
+    const before = await lemon('GET', C, { token: lemonKey });
     const beforeRename = structuredClone(app.ctx.data.submissions[A.id]);
-    // I/O names stay unchanged: filenames change, never contestants' source code.
-    await lemon('PUT', C + '/tasks/0', { json: { sourceFileName: 'sum', problemTitle: '求和' }, token: lemonKey });
     await admin('PUT', '/api/admin/contests/' + A.id, { problems: [{ name: 'sum', previousName: 'aplusb', title: '求和' }] });
-    app.ctx.lemon.rt(app.ctx.contest(A.id)).finalTriedAt = 0;
     for (const user of [byName['SC-00001'], byName['SC-00002']]) {
       assert.deepEqual(app.ctx.data.submissions[A.id][user.id].sum, beforeRename[user.id].aplusb);
       assert.equal(app.ctx.data.submissions[A.id][user.id].aplusb, undefined);
     }
-    board = await waitFor('renamed files post-contest judge', async () => {
-      const b = await admin('GET', `/api/admin/contests/${A.id}/board`);
-      return b.lemon.finalDone && !b.lemon.busy && b.rows.every(r => r.cells.sum?.judged && r.cells.sum.synced) && b;
-    });
-    assert.deepEqual(board.rows.map(r => r.cells.sum.score), [75, 75]);
-    assert.deepEqual([board.lemon.history[0].kind, board.lemon.history[0].mode], ['final', 'unjudged']);
     assert.equal((await admin('GET', `/api/admin/contests/${A.id}/source/${byName['SC-00001'].id}/sum`)).code, WA);
-    assert.equal(fs.readFileSync(path.join(LEMON_ROOT, lemonContest, 'source', '张三', 'sum.cpp'), 'utf8'), WA);
-
-    step('a new folder name format renames the LemonServer folders, which are judged again');
     await admin('PUT', '/api/admin/contests/' + A.id, { folderFormat: 'te{id:3}st' });
-    app.ctx.lemon.rt(app.ctx.contest(A.id)).finalTriedAt = 0;
-    board = await waitFor('renamed folders judged', async () => {
-      const b = await admin('GET', `/api/admin/contests/${A.id}/board`);
-      return b.lemon.finalDone && !b.lemon.busy && b.rows.every(r => r.cells.sum?.judged && r.cells.sum.synced) && b;
-    }, 90000);
-    assert.deepEqual(board.rows.map(r => [r.username, r.folder, r.cells.sum.score]), [['SC-00001', 'te001st', 75], ['SC-00002', 'te002st', 75]]);
-    assert.deepEqual(fs.readdirSync(path.join(LEMON_ROOT, lemonContest, 'source')).sort(), ['te001st', 'te002st']);
-    assert.deepEqual((await lemon('GET', C, { token: lemonKey })).contestants.map(x => x.name).sort(), ['te001st', 'te002st']);
+    await app.ctx.lemon.tick();
+    const stats = await admin('POST', '/api/admin/contest-statistics', { ids: [A.id] });
+    assert.deepEqual(stats.rows.map(r => [r.username, r.average, r.meanZ]), [['SC-00001', 75, 0], ['SC-00002', 75, 0]]);
+    assert.deepEqual((await lemon('GET', C, { token: lemonKey })).contestants, before.contestants);
+    assert.equal(fs.readFileSync(path.join(LEMON_ROOT, lemonContest, 'source', '张三', 'aplusb.cpp'), 'utf8'), WA);
     assert.ok(fs.existsSync(path.join(dataDir, 'submissions', '测试赛2', 'SC-00001', 'sum.cpp')), 'the local copy keeps account names');
   }
   await admin('PUT', '/api/admin/password', { current: '123456', password: '12' }, { expect: 400 });

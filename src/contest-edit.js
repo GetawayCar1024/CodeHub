@@ -56,7 +56,8 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
   const layoutChanged = !!contest.subFolder !== !!next.subFolder;
   const filesChanged = renames.size || layoutChanged;
   const rt = ctx.lemon.rt(contest);
-  if ((filesChanged || folderChanged) && (rt.busy || rt.uploads || rt.tasksUpdating))
+  const linkChanged = contest.lemon?.contest !== next.lemon?.contest || !!contest.lemon?.readOnly !== !!next.lemon?.readOnly;
+  if ((filesChanged || folderChanged || linkChanged) && (rt.busy || rt.uploads || rt.tasksUpdating))
     fail(409, '正在同步或评测，请完成后再修改文件名');
 
   const data = ctx.data, id = contest.id;
@@ -121,14 +122,14 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
     }
   }
   const nextPending = pending || {};
-  if (ctx.lemon.linked(next)) {
+  if (ctx.lemon.canSync(next)) {
     for (const [uid, problems] of Object.entries(oldSubmissions || {}))
       for (const from of Object.keys(problems))
         if (layoutChanged || renames.has(from)) nextPending[uid + '|' + (renames.get(from) || from)] = Date.now() + Math.random();
   }
 
   const undo = [];
-  const nextState = ctx.lemon.linked(next) && filesChanged ? { ...ctx.lemon.state(contest), finalDone: false } : null;
+  const nextState = ctx.lemon.canSync(next) && filesChanged ? { ...ctx.lemon.state(contest), finalDone: false } : null;
   const move = (from, to) => { fs.renameSync(from, to); undo.push(() => fs.renameSync(to, from)); };
   try {
     for (const item of moves) {
@@ -155,15 +156,18 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
     }
     Object.assign(contest, next);
     if (submissions) data.submissions[id] = submissions;
-    if (filesChanged && (oldPending || ctx.lemon.linked(contest))) data.lemonPending[id] = nextPending;
+    if (filesChanged && (oldPending || ctx.lemon.canSync(contest))) data.lemonPending[id] = nextPending;
     if (nextState) data.lemonState[id] = nextState;
+    if (oldContest.lemon?.contest !== next.lemon?.contest && (!next.lemon?.contest || next.lemon.readOnly)) {
+      delete data.lemonState[id]; delete data.lemonPending[id];
+    }
     if (folderChanged) for (const key of contestStateKeys) if (Object.hasOwn(data[key], id)) {
       data[key][next.id] = data[key][id]; delete data[key][id];
     }
     ctx.store.flush();
   } catch (error) {
+    for (const key of Object.keys(contest)) if (!Object.hasOwn(oldContest, key)) delete contest[key];
     Object.assign(contest, oldContest);
-    if (oldContest.aliases === undefined) delete contest.aliases;
     Object.assign(data, oldMaps);
     let rollbackFailed = false;
     for (const rollback of undo.reverse()) {

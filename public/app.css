@@ -400,7 +400,14 @@ table.list td.cell.clickable { cursor: pointer; }
 
 /* ---------- admin ---------- */
 .contest-list .row { min-height: 64px; }
-.contest-list .name { font-weight: 600; }
+.contest-list .name { font-weight: 600; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.catalog-name { padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: left; }
+.catalog-tools input[type=search] { flex: 1 1 215px; min-width: 0; }
+.score-report .list th { position: static; }
+.score-report .list th[colspan] { color: var(--text); background: var(--card2); border-right: 1px solid var(--sep); }
+.score-report .list td { font-variant-numeric: tabular-nums; text-align: right; }
+.score-report .list td:nth-child(-n+2) { text-align: left; }
+.score-report .ordered { font-weight: 600; color: var(--blue); }
 .problem-rows { display: flex; flex-direction: column; gap: 8px; }
 .problem-rows .prow { display: flex; gap: 8px; align-items: center; }
 .problem-rows .prow .idx { width: 22px; color: var(--muted); text-align: right; }

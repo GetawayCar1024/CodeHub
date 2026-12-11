@@ -34,6 +34,7 @@ const DEFAULTS = {
   groups: [],
   contests: [],
   contestPresets: [],
+  contestTags: [],
   submissions: {},
   participants: {}, // contest id -> user id -> first confirmed entry time
   // contest id -> user id -> when the contestant finished the contest early

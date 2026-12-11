@@ -29,7 +29,7 @@ async function fixture(run) {
 
 const contestBody = (extra = {}) => ({ name: 'shared', startTime: Date.now() + 60000, endTime: Date.now() + 3660000, problems: [{ name: 'sum' }], ...extra });
 
-test('archived LemonServer contests are not offered and cannot be linked', async () => fixture(async ({ app, admin }) => {
+test('live contests do not offer or accept archived LemonServer links', async () => fixture(async ({ app, admin }) => {
   const remote = { open: { name: 'open', archived: false, tasks: [] }, old: { name: 'old', archived: true, tasks: [] } };
   app.ctx.lemon.client.call = async (method, endpoint) => {
     if (endpoint === '/api/contests') return { contests: [{ name: 'open', title: 'Open', tasks: 1, archived: false }, { name: 'old', title: 'Old', tasks: 2, archived: true }] };

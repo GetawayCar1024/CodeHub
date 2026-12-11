@@ -54,7 +54,7 @@ async function api(method, url, body, opts = {}) {
   }
   const res = await fetch(url, { method, headers, body: payload, credentials: 'same-origin' });
   const ct = res.headers.get('content-type') || '';
-  const data = ct.includes('json') ? await res.json() : await res.text();
+  const data = opts.blob && res.ok ? await res.blob() : ct.includes('json') ? await res.json() : await res.text();
   if (!res.ok) {
     const err = new Error((data && data.error) || `HTTP ${res.status}`);
     err.status = res.status;
@@ -206,6 +206,13 @@ function download(url) {
   a.remove();
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = h('a', { href: url, download: filename });
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function pickFile(accept) {
   return new Promise((resolve) => {
     const input = h('input', { type: 'file', accept: accept || null, style: { display: 'none' } });
@@ -344,6 +351,7 @@ async function route() {
       const [, a, b, c] = parts;
       if (!a) return await renderAdminContests();
       if (a === 'page') return await renderAdminContests(Math.max(1, Number.parseInt(b, 10) || 1));
+      if (a === 'statistics') return await renderStatistics(parts.slice(2));
       if (a === 'new') return await renderContestForm(null);
       if (a === 'c' && c === 'edit') return await renderContestForm(b);
       if (a === 'c') return await renderBoard(b);
@@ -407,24 +415,7 @@ const phaseOf = (c) => {
 };
 
 async function renderContestList(page = 1) {
-  const r = await api('GET', `/api/contests?page=${page}&pageSize=20`);
-  if (r.page !== page && page !== 1) return go(r.page > 1 ? '#/page/' + r.page : '#/');
-  const main = shell(null, h('div', { class: 'page-head' }, h('h2', null, '比赛'),
-    r.total > r.pageSize ? h('span', { class: 'muted' }, `共 ${r.total} 场`) : null));
-  main.classList.add('narrow');
-  if (!r.contests.length) {
-    main.appendChild(h('div', { class: 'card empty' }, '当前没有比赛'));
-  } else {
-    append(main, h('div', { class: 'group contest-list' }, r.contests.map((c) =>
-      h('div', { class: 'row link', 'data-contest': c.id, 'aria-disabled': !!c.historyBlocked, onclick: () => c.historyBlocked ? toast('正在参加严格模式比赛，暂时不能查看历史比赛', true) : go('#/c/' + enc(c.id)) },
-        h('div', { class: 'grow' },
-          h('div', { class: 'name' }, c.title, h('span', { class: 'muted small', style: { marginLeft: '10px' } }, c.strict ? '严格模式' : '非严格模式')),
-          h('div', { class: 'muted small' }, fmtRange(c.startTime, c.endTime))),
-        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.historyBlocked ? '暂不可查看' : c.phase === 'ended' && !c.joinedAt ? '未参加' : PHASE[c.phase]),
-        h('span', { class: 'chev' }, '›')))),
-    pager(r.page, r.pages, (p) => (p > 1 ? '#/page/' + p : '#/')));
-  }
-  refreshWhenChanged(`/api/contests?page=${page}&pageSize=20`, r);
+  return renderCatalog(false, page);
 }
 
 // Re-render the page when the list behind it changed.
@@ -649,26 +640,7 @@ function pager(page, pages, href) {
 }
 
 async function renderAdminContests(page = 1) {
-  const r = await api('GET', `/api/admin/contests?page=${page}&pageSize=20`);
-  if (r.page !== page && page !== 1) return go(r.page > 1 ? '#/admin/page/' + r.page : '#/admin');
-  const list = r.contests;
-  const main = shell('contests', h('div', { class: 'page-head' }, h('h2', null, '比赛'),
-    r.total ? h('span', { class: 'muted' }, `共 ${r.total} 场`) : null,
-    h('div', { class: 'right' }, h('button', { class: 'primary', onclick: () => go('#/admin/new') }, '新建比赛'))));
-  if (!list.length) {
-    main.appendChild(h('div', { class: 'card empty' }, '还没有比赛'));
-    return;
-  }
-  append(main, h('div', { class: 'group contest-list' }, list.map((c) =>
-    h('div', { class: 'row link', onclick: () => go('#/admin/c/' + enc(c.id)) },
-      h('div', { class: 'grow' },
-        h('div', { class: 'name' }, c.title, c.title !== c.name ? h('span', { class: 'muted small', style: { fontWeight: 400, marginLeft: '8px' } }, c.name) : null),
-        h('div', { class: 'muted small' }, `${fmtRange(c.startTime, c.endTime)} · ${c.problems.length} 题 · ${c.submissions} 份提交`)),
-      c.lemon.contest ? h('span', { class: 'badge blue' }, 'LemonServer') : null,
-      h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, PHASE[c.phase]),
-      h('span', { class: 'chev' }, '›')))),
-    pager(r.page, r.pages, (p) => (p > 1 ? '#/admin/page/' + p : '#/admin')));
-  refreshWhenChanged(`/api/admin/contests?page=${page}&pageSize=20`, r);
+  return renderCatalog(true, page);
 }
 
 // The editor owns its draft. Saving a preset only takes a snapshot; loading one fills this form.
@@ -721,11 +693,12 @@ function contestPresetControls(presets, snapshot, apply) {
 async function renderContestForm(id) {
   id = id == null ? null : enc(id);
   const editorHash = location.hash, adminSession = S.signIn;
-  const [loadedContest, groups, settings, presets] = await Promise.all([
+  const [loadedContest, groups, settings, presets, tags] = await Promise.all([
     id ? api('GET', '/api/admin/contests/' + id) : null,
     api('GET', '/api/admin/groups'),
     api('GET', '/api/admin/settings'),
     api('GET', '/api/admin/contest-presets'),
+    api('GET', '/api/admin/contest-tags'),
   ]);
   if (location.hash !== editorHash || S.signIn !== adminSession || !isAdmin()) return;
   let contest = loadedContest, saving = false;
@@ -756,10 +729,17 @@ async function renderContestForm(id) {
   main.classList.add('narrow');
 
   const input = (key, attrs = {}) => h('input', { type: 'text', class: 'full', value: f[key] ?? '', oninput: (e) => { f[key] = e.target.value; }, ...attrs });
-  const timeLocked = !!(contest && contest.phase === 'ended');
-  const timeInput = (key) => h('input', { type: 'datetime-local', disabled: timeLocked, min: toLocalInput(Date.now()), value: toLocalInput(f[key]), onchange: (e) => { f[key] = fromLocalInput(e.target.value); } });
+  const archivedDraft = () => Number.isFinite(f.startTime) && f.startTime < f.endTime && f.endTime <= now();
+  const archiveNote = h('div', { class: 'section-foot' });
+  let updateLemonMode = () => {};
+  const showArchive = () => {
+    archiveNote.textContent = archivedDraft() ? '存档模式：可校正过去的起止时间和公开参数，关联 LemonServer 仅读取成绩。' : '开始和结束时间都在过去时，比赛自动存档。';
+    updateLemonMode();
+  };
+  const timeInput = (key) => h('input', { type: 'datetime-local', max: contest?.archived ? toLocalInput(now()) : null, value: toLocalInput(f[key]),
+    onchange: (e) => { f[key] = fromLocalInput(e.target.value); showArchive(); } });
   const minuteInput = (key, label) => h('input', { type: 'number', name: key, 'aria-label': label, min: 0, max: 10080, step: 1,
-    disabled: timeLocked, value: f[key], oninput: (e) => { f[key] = e.target.value === '' ? '' : Number(e.target.value); } });
+    value: f[key], oninput: (e) => { f[key] = e.target.value === '' ? '' : Number(e.target.value); } });
   const startInput = timeInput('startTime'), endInput = timeInput('endTime'), earlyInput = minuteInput('earlyMinutes', '提前进入时间');
   const strictSwitch = switchEl(f.strict !== false, value => { f.strict = value; });
   const folderSwitch = switchEl(f.subFolder, value => { f.subFolder = value; });
@@ -773,7 +753,15 @@ async function renderContestForm(id) {
       row('开始时间', startInput),
       row('结束时间', endInput),
       row('严格模式', strictSwitch),
-      row('提前进入', earlyInput, h('span', { class: 'muted' }, '分钟（开赛前）'))));
+      row('提前进入', earlyInput, h('span', { class: 'muted' }, '分钟（开赛前）'))), archiveNote);
+  showArchive();
+  f.tags ??= [];
+  const tagBox = h('div', { class: 'flex' });
+  const drawTags = () => put(tagBox, tags.map(t => h('button', { type: 'button', class: 'chip' + (f.tags.includes(t.id) ? ' on' : ''),
+    'aria-pressed': String(f.tags.includes(t.id)), onclick: () => { f.tags = f.tags.includes(t.id) ? f.tags.filter(id => id !== t.id) : [...f.tags, t.id]; drawTags(); } }, t.name)),
+    h('button', { class: 'small plain', onclick: () => manageContestTags(tags, drawTags) }, '管理标签…'));
+  drawTags();
+  append(main, h('div', { class: 'section-title' }, '比赛标签'), h('div', { class: 'card' }, tagBox));
 
   // --- problems
   const plist = h('div', { class: 'problem-rows' });
@@ -969,7 +957,7 @@ async function renderContestForm(id) {
         r.examples.length ? h('span', { class: 'mono' }, r.examples.join('、') + '…') : null,
         r.capacity ? h('span', { class: 'muted' }, `最多 ${r.capacity} 个编号，可参赛 ${r.eligible} 人`) : null,
         r.error ? h('span', { class: 'danger-text' }, r.error) : null,
-        renamed && !r.error ? h('span', { class: 'warn-text' }, '保存后 LemonServer 上已同步的文件夹会改用新名称，需要重新评测') : null);
+       renamed && !archivedDraft() && !r.error ? h('span', { class: 'warn-text' }, '保存后 LemonServer 上已同步的文件夹会改用新名称，需要重新评测') : null);
     }, delay);
   };
   append(main, h('div', { class: 'section-title' }, '存储'),
@@ -994,7 +982,7 @@ async function renderContestForm(id) {
     if (saving) throw Error('比赛正在保存，请稍后载入预设');
     if (cfg.groups.some(id => !groups.some(g => g.id === id))) throw Error('参赛分组已变化，请刷新页面后重试');
     const notes = [];
-    if (timeLocked || (contest && now() >= contest.startTime)) notes.push('比赛已开赛，保留原时间设置。');
+    if (contest && now() >= contest.startTime) notes.push('比赛已开赛，保留原时间设置。');
     else {
       if (!startInput.value) throw Error('请先选择本场比赛的开始日期');
       const start = fromLocalInput(startInput.value.split('T')[0] + 'T' + cfg.startClock);
@@ -1002,6 +990,7 @@ async function renderContestForm(id) {
       if (!Number.isFinite(new Date(end).getTime())) throw Error('载入后结束时间无效，请检查开始日期');
       f.startTime = start; f.endTime = end; f.earlyMinutes = cfg.earlyMinutes;
       startInput.value = toLocalInput(start); endInput.value = toLocalInput(end); earlyInput.value = f.earlyMinutes;
+      showArchive();
       if (start < Math.floor(now() / 60000) * 60000) notes.push('该日期的开赛时刻已过，请调整日期。');
       if (f.earlyMinutes < f.downZipReleaseMinutes) notes.push('请在保存前调整提前进入或题包公开时间，使公开时间不早于允许进入的时间。');
     }
@@ -1031,12 +1020,17 @@ async function renderContestForm(id) {
   // --- LemonServer
   if (lemonOn || f.lemon.contest) {
     const select = h('select', { onchange: () => { f.lemon.contest = select.value; } }, h('option', { value: '' }, '不关联'));
+    let remotes = [];
+    const showRemotes = () => {
+      const choices = remotes.filter(r => !r.archived || archivedDraft() || r.name === f.lemon.contest);
+      if (f.lemon.contest && !choices.some(r => r.name === f.lemon.contest)) choices.push({ name: f.lemon.contest });
+      put(select, h('option', { value: '' }, '不关联'), choices.map(r => h('option', { value: r.name, selected: r.name === f.lemon.contest }, r.name + (r.archived ? '（已存档）' : ''))));
+    };
     const loadLemon = async (selectName) => {
       try {
-        const names = (await api('GET', '/api/admin/lemon/contests')).map((x) => x.name);
-        if (f.lemon.contest && !names.includes(f.lemon.contest)) names.push(f.lemon.contest);
-        put(select, h('option', { value: '' }, '不关联'), ...names.map((n) => h('option', { value: n, selected: n === f.lemon.contest }, n)));
-        if (selectName) { select.value = selectName; f.lemon.contest = selectName; }
+        remotes = await api('GET', '/api/admin/lemon/contests?archives=1');
+        if (selectName) f.lemon.contest = selectName;
+        showRemotes();
       } catch (e) {
         put(select, h('option', { value: f.lemon.contest }, f.lemon.contest || '不关联'));
         lemonErr.textContent = e.message;
@@ -1061,11 +1055,19 @@ async function renderContestForm(id) {
       f.lemon.interval = v === 'after' ? null : v === 'submit' ? 0 : Number(minutes.value) || 10;
       minutesWrap.classList.toggle('hidden', v !== 'period');
     });
+    const judgeRow = row('评测', seg, minutesWrap);
+    const judgeNote = h('div', { class: 'section-foot' });
+    updateLemonMode = () => {
+      const archived = archivedDraft();
+      createBtn.classList.toggle('hidden', archived); judgeRow.classList.toggle('hidden', archived);
+      judgeNote.textContent = archived ? '存档只关联已有比赛；不会上传、认领选手或重评。' : '只评测未评测的代码，赛后再评测一次';
+      showRemotes();
+    };
+    updateLemonMode();
     append(main, h('div', { class: 'section-title' }, 'LemonServer'),
       h('div', { class: 'group' },
         row('关联比赛', select, createBtn, lemonErr),
-        row('评测', seg, minutesWrap)),
-      h('div', { class: 'section-foot' }, '只评测未评测的代码，赛后再评测一次'));
+        judgeRow), judgeNote);
     f._reloadLemon = loadLemon;
   }
 
@@ -1077,7 +1079,7 @@ async function renderContestForm(id) {
 
   const importFromLemon = async () => {
     let list;
-    try { list = await api('GET', '/api/admin/lemon/contests'); } catch (e) { return fail(e); }
+    try { list = await api('GET', '/api/admin/lemon/contests' + (archivedDraft() ? '?archives=1' : '')); } catch (e) { return fail(e); }
     if (!list.length) return toast('LemonServer 上没有比赛', true);
     const sel = h('select', { class: 'full' }, list.map((x) => h('option', { value: x.name, selected: x.name === f.lemon.contest },
       `${x.name}（${x.tasks ?? '?'} 题）`)));
@@ -1110,7 +1112,7 @@ async function renderContestForm(id) {
       return toast('须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（开赛前分钟数）', true);
     const body = {
       name: (f.name || '').trim(), title: f.title, startTime: f.startTime, endTime: f.endTime,
-      earlyMinutes: f.earlyMinutes, problems: f.problems.filter((p) => p.name || p.title), groups: f.groups,
+      earlyMinutes: f.earlyMinutes, problems: f.problems.filter((p) => p.name || p.title), groups: f.groups, tags: f.tags,
       ...(contest && appliedProblemPreset ? { preserveSubmittedProblems: true } : {}),
       downZipReleaseMinutes: f.downZipReleaseMinutes, passwordReleaseMinutes: f.passwordReleaseMinutes,
       subFolder: f.subFolder, folderFormat: f.folderFormat, strict: f.strict !== false, downZipPassword: f.downZipPassword, lemon: { contest: f.lemon.contest || '', interval: f.lemon.interval },
@@ -1179,13 +1181,13 @@ async function renderBoard(id) {
         h('span', { class: 'mono' }, L.contest),
         L.reachable ? h('span', { class: 'ok-text' }, '已连接') : h('span', { class: 'danger-text' }, L.error || '无法连接'),
         L.judging ? h('span', { class: 'badge blue' }, '正在评测') : L.queuedJobs ? h('span', { class: 'badge orange' }, '排队中') : null,
-        h('span', { class: 'muted' }, '评测：' + (c.lemon.interval === null ? '赛后统一' : c.lemon.interval === 0 ? '每次提交' : `每 ${c.lemon.interval} 分钟`)),
+        h('span', { class: 'muted' }, c.archived ? '存档关联 · 只读' : '评测：' + (c.lemon.interval === null ? '赛后统一' : c.lemon.interval === 0 ? '每次提交' : `每 ${c.lemon.interval} 分钟`)),
         L.pendingUploads ? h('span', { class: 'warn-text' }, `待上传 ${L.pendingUploads}`) : null,
         L.finalDone ? h('span', { class: 'ok-text' }, '赛后评测已完成') : null,
         L.task ? h('span', { class: 'muted' }, `最近任务：${TASK_KIND[L.task.kind] || L.task.kind}${L.task.mode === 'all' ? '（全部）' : ''} · ${TASK_STATE[L.task.state] || L.task.state}${L.task.progress && L.task.state === 'judging' ? ' ' + L.task.progress : ''}${L.task.state === 'queued' ? ` 第 ${L.task.position} 位` : ''}${L.task.message ? ' · ' + L.task.message : ''} · ${fmtTime(L.task.startedAt, false).slice(6)}`) : null,
         h('div', { class: 'grow' }),
-        h('button', { class: 'small', disabled: L.busy, onclick: () => act('judge') }, '立即评测'),
-        h('button', { class: 'small', onclick: () => act('resync') }, '重新同步'),
+        c.archived ? null : h('button', { class: 'small', disabled: L.busy, onclick: () => act('judge') }, '立即评测'),
+        c.archived ? null : h('button', { class: 'small', onclick: () => act('resync') }, '重新同步'),
         h('a', { class: 'btn small primary', href: L.link, target: '_blank' }, '评测结果 ↗')),
       [L.uploadError && `上传失败：${L.uploadError}`,
         b.missingTasks.length && `LemonServer 中缺少试题：${b.missingTasks.join('、')}`,
@@ -1253,9 +1255,10 @@ async function renderBoard(id) {
     put(body,
       h('div', { class: 'page-head' },
         h('h2', null, c.title),
-        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, PHASE[c.phase]),
+        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.archived ? '存档' : PHASE[c.phase]),
         h('span', { class: 'muted' }, fmtRange(c.startTime, c.endTime)),
         h('div', { class: 'right' },
+          c.archived ? h('button', { 'data-archive-import': true, onclick: () => archiveImportDialog(c, reload) }, '导入代码 ZIP…') : null,
           b.rows.some((r) => r.folder) ? h('a', { class: 'btn', href: `/api/admin/contests/${enc(c.id)}/folders.csv`, title: '文件夹名、编号与账号的对应关系' }, '下载对照表') : null,
           submitted ? h('a', { class: 'btn', href: `/api/admin/contests/${enc(c.id)}/archive.zip` }, '下载全部代码') : null,
           h('button', { onclick: () => go(`#/admin/c/${enc(c.id)}/edit`) }, '编辑'))),
@@ -1372,11 +1375,12 @@ async function renderUsers() {
         const format = h('select', { 'aria-label': '导出文件类型' }, ...['csv', 'tsv', 'txt', 'json'].map(type => h('option', { value: type }, type.toUpperCase())));
         const scope = sel.size ? `已选 ${sel.size} 名用户` : groupFilter === 'none' ? '未分组用户' : groupFilter ? `分组：${gname(Number(groupFilter))}` : '全部用户';
         modal('导出用户', h('div', { class: 'stack' }, h('p', null, scope), row('文件类型', format)), [
-          { label: '取消' }, { label: '下载', primary: true, onClick: () => {
+           { label: '取消' }, { label: '下载', primary: true, onClick: async () => {
             const query = new URLSearchParams({ format: format.value });
             if (sel.size) query.set('ids', [...sel].join(',')); else if (groupFilter) query.set('group', groupFilter);
-            const link = h('a', { href: '/api/admin/users/export?' + query, download: 'users.' + format.value });
-            document.body.appendChild(link); link.click(); link.remove();
+            const blob = await api('GET', '/api/admin/users/export?' + query, undefined, { blob: true });
+            downloadBlob(blob, 'users.' + format.value);
+            sel.clear(); render();
           } },
         ]);
       } }, '导出'),
@@ -1460,6 +1464,7 @@ async function renderUsers() {
       { label: '确定', primary: true, onClick: async () => {
         if (!gp.value.length) { toast('请选择分组', true); return false; }
         await api('POST', '/api/admin/users/batch', { ids: [...sel], action, groups: gp.value });
+        sel.clear(); render();
         toast('已更新');
         reload();
       } },

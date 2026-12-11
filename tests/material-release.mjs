@@ -162,8 +162,8 @@ test('schedule changes apply to the API and direct downloads, and survive persis
   const stored = JSON.parse(fs.readFileSync(path.join(home, 'codehub.json'), 'utf8')).contests.find(item => item.id === c.id);
   assert.deepEqual([stored.downZipReleaseMinutes, stored.passwordReleaseMinutes], [10, 5]);
   at(start + 60 * MINUTE);
-  await admin('PUT', adminPath, { passwordReleaseMinutes: 0 }, { status: 409 });
-  assert.equal(app.ctx.contest(c.id).passwordReleaseMinutes, 5);
+  await admin('PUT', adminPath, { passwordReleaseMinutes: 0 });
+  assert.equal(app.ctx.contest(c.id).passwordReleaseMinutes, 0);
 }));
 
 test('resource release does not bypass authentication or contest groups', async t => fixture(t, async ({ student, outsider, anonymous, c, start, publicPath, at }) => {

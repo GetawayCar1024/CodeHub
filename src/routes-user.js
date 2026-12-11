@@ -8,6 +8,7 @@ import { contestMaterials } from './contest-materials.js';
 import { allowedFor, contestPhase, contestantEnd, extraMinutes } from './contest-time.js';
 import { historyBlocked, joinedAt, joinContest } from './participation.js';
 import { contestFolders } from './folder-names.js';
+import { searchContests } from './contest-catalog.js';
 export { allowedFor, contestPhase } from './contest-time.js';
 
 // Running and future contests first (earliest start first), then ended ones (latest start first).
@@ -109,10 +110,12 @@ export function setupUserRoutes(router, ctx) {
       const phase = contestPhase(c, now, user.id);
       return allowedFor(c, user) && phase !== 'upcoming';
     });
-    const { items, ...pageInfo } = paginate(req, sortContests(open.map(c => ({ ...c, endTime: contestantEnd(c, user.id) })), now));
+    const filtered = searchContests(open, data, req.query);
+    const { items, ...pageInfo } = paginate(req, sortContests(filtered.map(c => ({ ...c, endTime: contestantEnd(c, user.id) })), now));
     const contests = items.map((c) => ({ id: c.id, title: c.title, startTime: c.startTime, endTime: c.endTime, phase: contestPhase(c, now), problems: c.problems.length,
-      strict: c.strict !== false, joinedAt: joinedAt(data, c, user.id), historyBlocked: historyBlocked(data, ctx.contest(c.id), user, now) }));
-    return { serverTime: now, ...pageInfo, contests };
+      tags: c.tags || [], linked: !!c.lemon?.contest, strict: c.strict !== false, joinedAt: joinedAt(data, c, user.id), historyBlocked: historyBlocked(data, ctx.contest(c.id), user, now) }));
+    return { serverTime: now, ...pageInfo, contests, tags: data.contestTags.filter(t => open.some(c => c.tags?.includes(t.id))),
+      groups: data.groups.filter(g => user.groups?.includes(g.id)).map(({ id, name }) => ({ id, name })) };
   });
 
   router.get('/api/contests/:id', async (req, res, p) => {
@@ -167,8 +170,9 @@ export function setupUserRoutes(router, ctx) {
   });
 
   router.post('/api/contests/:id/submit', async (req, res, p) => {
-    const { c, user, phase } = openContest(req, p.id, true);
+    needUser(req);
     const body = await readJson(req, data.settings.maxCodeKiB * 1024 * 2 + 4096);
+    const { c, user, phase } = openContest(req, p.id, true);
     if (phase !== 'running') fail(403, phase === 'before' ? '比赛尚未开始' : '比赛已结束');
     if (data.finished[c.id]?.[user.id]) fail(403, '你已结束比赛，不能再提交');
     if (!contestMaterials(c).problemsReleased) fail(403, '题目待公布');

@@ -45,8 +45,8 @@ export function readBody(req, limit) {
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
+        chunks.length = 0;
         reject(new HttpError(413, '请求过大'));
-        req.destroy();
         return;
       }
       chunks.push(c);

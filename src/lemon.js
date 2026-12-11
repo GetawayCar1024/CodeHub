@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { lastEnd } from './contest-time.js';
+import { isArchive, lastEnd } from './contest-time.js';
 import { contestFolders } from './folder-names.js';
 import { joinedAt } from './participation.js';
 
@@ -77,7 +77,7 @@ export class LemonLink {
   start() {
     // Contests linked by an older CodeHub: claim their contestants on LemonServer once.
     for (const c of this.ctx.data.contests)
-      if (this.linked(c) && this.state(c).claimedBy !== this.ctx.data.instanceId) this.claimAll(c);
+      if (this.canSync(c) && !isArchive(c) && this.state(c).claimedBy !== this.ctx.data.instanceId) this.claimAll(c);
     this.timer = setInterval(() => this.tick().catch((e) => this.ctx.log('lemon tick:', e.message)), 5000);
     this.timer.unref?.();
   }
@@ -120,6 +120,15 @@ export class LemonLink {
 
   linked(c) { return this.client.configured() && !!c.lemon?.contest; }
 
+  // A previously live contest can finish its scheduled final run after the last extension.
+  // Linking or restoring an archive never starts that lifecycle, including after a restart.
+  canSync(c) {
+    if (!this.linked(c) || c.lemon.readOnly) return false;
+    if (!isArchive(c)) return true;
+    const end = lastEnd(c, this.ctx.data.users), state = this.ctx.data.lemonState[c.id];
+    return end > Date.now() || !!(state && !state.finalDone && state.linkedAt < end);
+  }
+
   cpath(c) { return this.client.contestPath(c.lemon.contest); }
 
   pendingOf(c) {
@@ -151,7 +160,7 @@ export class LemonLink {
   // The folder name format changed: renamed contestants are uploaded again (the next upload removes their
   // old folders first) and, after the contest, judged again. Until then the board shows them as not uploaded.
   foldersChanged(c) {
-    if (!this.linked(c)) return;
+    if (!this.canSync(c) || isArchive(c)) return;
     const { names } = contestFolders(this.ctx.data, c);
     const st = this.state(c), pending = this.pendingOf(c), subs = this.ctx.data.submissions[c.id] || {};
     const version = Date.now() + Math.random();
@@ -169,14 +178,14 @@ export class LemonLink {
   // ---- submissions ----
 
   onJoin(c, user) {
-    if (!this.linked(c)) return;
+    if (!this.canSync(c)) return;
     this.pendingOf(c)[user.id + '|'] = Date.now() + Math.random();
     this.ctx.store.save();
     this.flushUploads(c);
   }
 
   onSubmit(c, user, problem) {
-    if (!this.linked(c)) return;
+    if (!this.canSync(c)) return;
     this.pendingOf(c)[user.id + '|' + problem] = Date.now() + Math.random();
     this.ctx.store.save();
     this.flushUploads(c).then(() => {
@@ -188,6 +197,7 @@ export class LemonLink {
   }
 
   markAllPending(c) {
+    if (!this.canSync(c)) return;
     const subs = this.ctx.data.submissions[c.id] || {};
     const pending = this.pendingOf(c);
     for (const user of this.ctx.data.users)
@@ -206,7 +216,7 @@ export class LemonLink {
   }
 
   async doFlush(c) {
-    if (!this.linked(c)) return false;
+    if (!this.canSync(c)) return false;
     const rt = this.rt(c);
     const pending = this.pendingOf(c);
     const subs = this.ctx.data.submissions[c.id] || {};
@@ -277,6 +287,13 @@ export class LemonLink {
 
   // Called when the link changes (or the problems / sub-folder setting change).
   relink(c) {
+    const rt = this.rt(c);
+    rt.remote = null;
+    if (c.lemon?.readOnly || (isArchive(c) && lastEnd(c, this.ctx.data.users) <= Date.now())) {
+      if (c.lemon?.contest) c.lemon.readOnly = true;
+      rt.needTasks = false; rt.pending = false;
+      return;
+    }
     const st = this.state(c);
     st.finalDone = false;
     st.linkedAt = Date.now();
@@ -284,8 +301,6 @@ export class LemonLink {
     st.claimedBy = this.ctx.data.instanceId;
     st.conflicts = [];
     st.remoteFolders = {}; // nothing of this contest exists in the newly linked one yet
-    const rt = this.rt(c);
-    rt.remote = null;
     rt.needTasks = true;
     this.markAllPending(c);
   }
@@ -296,6 +311,7 @@ export class LemonLink {
   }
 
   async ensureTasks(c) {
+    if (!this.canSync(c)) return;
     const rt = this.rt(c);
     rt.tasksUpdating = (rt.tasksUpdating || 0) + 1;
     try {
@@ -319,10 +335,24 @@ export class LemonLink {
   async remote(c, maxAge = 2500) {
     const rt = this.rt(c);
     if (rt.remote && Date.now() - rt.remoteAt < maxAge) return rt.remote;
+    const name = c.lemon.contest;
     try {
-      this.cache(c, await this.client.call('GET', this.cpath(c)));
+      const remote = await this.client.call('GET', this.cpath(c));
+      // Old manually judged rounds may have no CodeHub-owned rows. Published results can
+      // supplement those rows, while private contests stay scoped to this instance.
+      if (isArchive(c) && !this.canSync(c) && remote.public === true) {
+        let published;
+        try { published = await this.client.call('GET', '/api/public/contests/' + encodeURIComponent(name)); }
+        catch (error) { if (error.status !== 404) throw error; }
+        const people = new Map((published?.contestants || []).map(p => [p.name, p]));
+        for (const p of remote.contestants || []) people.set(p.name, p);
+        remote.contestants = [...people.values()];
+      }
+      if (c.lemon.contest !== name) return null;
+      this.cache(c, remote);
     } catch (e) {
       rt.remoteError = e.message;
+      rt.remote = null;
       return null;
     }
     return rt.remote;
@@ -348,6 +378,7 @@ export class LemonLink {
   // mode "unjudged": the cells LemonServer reports as not judged (new or re-submitted code);
   // mode "all": every submission.
   async runTask(c, kind, mode = 'unjudged') {
+    if (!this.canSync(c)) return 'skipped';
     const rt = this.rt(c);
     if (rt.busy) return 'busy';
     rt.busy = true;
@@ -421,7 +452,7 @@ export class LemonLink {
     if (!this.client.configured()) return;
     const now = Date.now();
     for (const c of this.ctx.data.contests) {
-      if (!this.linked(c)) continue;
+      if (!this.canSync(c)) continue;
       const st = this.state(c);
       const rt = this.rt(c);
       if (this.hasPending(c) && !rt.busy && now - (rt.uploadErrorAt || 0) > 10000) this.flushUploads(c);
@@ -482,8 +513,8 @@ export class LemonLink {
       busy: rt.busy,
       task: rt.task,
       history: rt.history.slice(0, 5),
-      pendingUploads: Object.keys(this.pendingOf(c)).length,
-      uploadError: rt.uploadError || null,
+      pendingUploads: this.canSync(c) ? Object.keys(this.pendingOf(c)).length : 0,
+      uploadError: this.canSync(c) ? rt.uploadError || null : null,
       conflicts: this.conflictsOf(c),
       finalDone: !!st.finalDone,
     };
