@@ -60,6 +60,12 @@ try {
     const page = await evaluate(`location.hash + '\\n' + (document.querySelector('main')?.innerText || document.body.innerText).slice(0, 1500)`).catch(() => '');
     throw new Error('Browser condition timed out: ' + expression + '\n--- page ---\n' + page);
   };
+  // A real mouse click in the middle of the element; modifiers: 2 Ctrl, 8 Shift.
+  const press = async (selector, modifiers = 0) => {
+    const at = await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()`);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1, modifiers });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1, modifiers });
+  };
   const copyFromViewer = async mode => {
     await wait('!!document.querySelector(".overlay .editor pre")');
     const lastLine = await evaluate(`(() => {
@@ -251,11 +257,19 @@ try {
     await wait('!document.querySelector(".overlay")');
     assert.equal(contest.extraMinutes[user.id] || 0, minutes, 'the entered value replaces the previous extra time');
   }
-  await evaluate(`api('POST','/api/admin/users/import',{text:'dora,test-password,Dora'})`);
+  await evaluate(`api('POST','/api/admin/users/import',{text:'dora,test-password,Dora\\nerin,test-password,Erin'})`);
   await evaluate('route()');
-  const dora = app.ctx.data.users.find(item => item.username === 'dora');
-  await wait(`!!document.querySelector('[data-pick="${dora.id}"]')`);
+  const dora = app.ctx.data.users.find(item => item.username === 'dora'), erin = app.ctx.data.users.find(item => item.username === 'erin');
+  await wait(`!!document.querySelector('[data-pick="${dora.id}"]') && !!document.querySelector('[data-pick="${erin.id}"]')`);
   assert.equal(await evaluate(`document.querySelector('[data-show-absent]').checked`), true, 'contestants who did not join are shown by default');
+  // Shift+click picks every contestant between the two clicks, in the order shown
+  const pickOrder = await evaluate(`[...document.querySelectorAll('[data-pick]:not(:disabled)')].map(box=>box.dataset.pick)`);
+  assert.ok(pickOrder.length >= 3, 'three contestants can be given extra time');
+  await press(`[data-pick="${pickOrder[0]}"]`);
+  await press(`[data-pick="${pickOrder[2]}"]`, 8);
+  await wait(`document.querySelectorAll('[data-pick]:checked').length===3 && document.querySelector('.bulkbar')?.textContent.includes('已选 3 人')`);
+  await evaluate(`[...document.querySelectorAll('.bulkbar button')].find(button=>button.textContent==='取消选择').click()`);
+  await wait(`!document.querySelector('[data-pick]:checked')`);
   await evaluate(`document.querySelector('[data-pick-all]').click()`);
   await wait('!!document.querySelector("[data-extend-selected]")');
   await evaluate(`document.querySelector('[data-extend-selected]').click()`);
@@ -268,10 +282,10 @@ try {
   assert.ok(await evaluate(`!!document.querySelector('tr[data-user="alice"]')`), 'joined contestants stay visible');
   await evaluate(`document.querySelector('[data-show-absent]').click()`);
   await wait(`!!document.querySelector('tr[data-user="dora"]')`);
-  app.ctx.data.users = app.ctx.data.users.filter(item => item !== dora);
-  delete contest.extraMinutes[user.id]; delete contest.extraMinutes[dora.id];
+  app.ctx.data.users = app.ctx.data.users.filter(item => item !== dora && item !== erin);
+  delete contest.extraMinutes[user.id]; delete contest.extraMinutes[dora.id]; delete contest.extraMinutes[erin.id];
   await evaluate('route()');
-  console.log('PASS extra-time controls set values directly, in bulk, and the board can hide absent contestants');
+  console.log('PASS extra-time controls set values directly, with Shift ranges and in bulk, and the board can hide absent contestants');
 
   await evaluate(`adminSource({id:${JSON.stringify(contestId)}},{id:${user.id},username:'alice'},{name:'new-alpha'})`);
   await copyFromViewer('modern');
@@ -483,7 +497,17 @@ try {
   await wait(`document.querySelector('.toasts')?.textContent.includes('fixture') && !!document.querySelector('.bulkbar')`);
   await evaluate(`document.querySelector('.overlay .modal-foot .primary').click()`);
   await wait(`!document.querySelector('.overlay') && !document.querySelector('.bulkbar') && !document.querySelector('tbody input:checked')`);
-  console.log('PASS completed batch operations clear users; failed operations keep the selection for retry');
+  // Shift+click selects the listed users between two clicks; on a selected user it clears that range again
+  await evaluate(`(()=>{const filter=document.querySelector('.toolbar select');filter.value='';filter.dispatchEvent(new Event('change'));})()`);
+  await wait(`document.querySelectorAll('tbody input[type=checkbox]').length>=3`);
+  await press('tbody tr:nth-child(1) input[type=checkbox]');
+  await press('tbody tr:nth-child(3) input[type=checkbox]', 8);
+  await wait(`document.querySelectorAll('tbody input:checked').length===3 && document.querySelector('.bulkbar')?.textContent.includes('已选 3 人')`);
+  await press('tbody tr:nth-child(2) input[type=checkbox]', 8);
+  await wait(`document.querySelectorAll('tbody input:checked').length===1 && document.querySelector('tbody tr:nth-child(1) input').checked`);
+  await evaluate(`[...document.querySelectorAll('.bulkbar button')].find(button=>button.textContent==='取消选择').click()`);
+  await wait(`!document.querySelector('.bulkbar')`);
+  console.log('PASS completed batch operations clear users; failed operations keep the selection for retry; Shift selects ranges');
   await evaluate(`location.hash='#/admin/c/${contestId}/edit'`); await wait('document.querySelectorAll(".prow").length===2');
   assert.equal(await evaluate(`(()=>{const row=[...document.querySelectorAll('.row')].find(row=>row.querySelector('.label')?.textContent==='子文件夹');return row.querySelector('input').disabled;})()`), false);
   console.log('PASS user export selection/group precedence, format picker and editable submission layout');
@@ -686,6 +710,18 @@ try {
   await wait(`!!window.csvContents`);
   const text = await evaluate('window.csvContents');
   assert.match(text, /ui-past-a 标准分/); assert.match(text.split('\r\n')[1], /^export-a,/);
+  // whom to count: everyone by default, or one group; the address keeps it, the method and order stay
+  const exportOne = app.ctx.data.groups.find(item => item.name === '导出一组');
+  assert.equal(await evaluate(`document.querySelector('select[aria-label=统计对象]').value`), '');
+  await setField('select[aria-label=统计对象]', String(exportOne.id), 'change');
+  await wait(`document.querySelectorAll('.score-report tbody tr').length===1`);
+  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`), 'export-a');
+  assert.match(await evaluate('location.hash'), new RegExp(`^#/admin/statistics\\?contests=[^&]+&group=${exportOne.id}$`));
+  assert.equal(await evaluate(`document.querySelector('.segmented button.on').textContent`), '最高分折百');
+  await evaluate('route()');
+  await wait(`document.querySelector('select[aria-label=统计对象]')?.value===${JSON.stringify(String(exportOne.id))} && document.querySelectorAll('.score-report tbody tr').length===1`);
+  await setField('select[aria-label=统计对象]', '', 'change');
+  await wait(`document.querySelectorAll('.score-report tbody tr').length===2 && !location.hash.includes('group=')`);
   // bulk tags on the selection
   await evaluate(`location.hash='#/admin'`);
   await wait(`!!document.querySelector('[data-tag-selected]')`);
@@ -694,7 +730,39 @@ try {
   await clickText('.overlay .modal-foot button', '确定');
   await wait(`!document.querySelector('.overlay')`);
   assert.deepEqual([app.ctx.contest('ui-past-a').tags, app.ctx.contest('ui-past-b').tags], [[], []]);
-  console.log('PASS past contests import code and fetch results read-only; tags page, multi-tag search, select-all, bulk tags and statistics');
+  console.log('PASS past contests import code and fetch results read-only; tags page, multi-tag search, select-all, bulk tags and statistics by group');
+
+  // While contests are selected a click selects instead of opening; Shift selects a range, also from a click on
+  // another page; Ctrl starts a selection and the arrow still opens the contest.
+  for (let i = 1; i <= 22; i++) await adminApi('POST', '/api/admin/contests', { name: 'range-' + String(i).padStart(2, '0'),
+    startTime: Date.UTC(2021, 0, i, 8), endTime: Date.UTC(2021, 0, i, 12), problems: [{ name: 'sum' }] });
+  const pickedNames = () => evaluate('[...catalogView.picked].sort()');
+  await evaluate(`location.hash='#/admin'`); await wait('!!document.querySelector(".filters")');
+  await clickText('.filter-row button', '清除筛选'); // the filters of the checks above are still set
+  await wait(`!!document.querySelector('.contest-list .list-head') && !document.querySelector('.contest-list .list-head input:checked, .contest-list .list-head input:indeterminate')`);
+  await setField('input[aria-label=搜索比赛]', 'range-');
+  await wait(`document.querySelectorAll('.contest-list [data-contest]').length===20 && document.querySelector('.page-head .muted').textContent==='共 22 场'`);
+  await press('[data-contest="range-22"] .grow', 2);
+  await wait(`document.querySelector('.list-head')?.textContent.includes('已选 1 场')`);
+  await press('[data-contest="range-20"] .grow');
+  await press('[data-contest="range-17"] .grow', 8);
+  await wait(`document.querySelector('.list-head')?.textContent.includes('已选 5 场')`);
+  assert.equal(await evaluate('location.hash'), '#/admin', 'selecting never opens a contest');
+  assert.deepEqual(await pickedNames(), ['range-17', 'range-18', 'range-19', 'range-20', 'range-22']);
+  await press('[data-contest="range-21"] a.chev');
+  await wait(`location.hash==='#/admin/c/range-21' && !!document.querySelector('.board-tools')`);
+  await evaluate(`location.hash='#/admin'`);
+  await wait(`document.querySelector('.list-head')?.textContent.includes('已选 5 场')`);
+  await clickText('.list-head button', '取消选择');
+  await wait(`document.querySelector('.list-head')?.textContent.includes('全选 22 场')`);
+  await press('[data-contest="range-05"] input');
+  await evaluate(`location.hash='#/admin/page/2'`);
+  await wait(`document.querySelectorAll('.contest-list [data-contest]').length===2 && !!document.querySelector('[data-contest="range-01"]')`);
+  await press('[data-contest="range-01"] input', 8);
+  await wait(`document.querySelector('.list-head')?.textContent.includes('已选 5 场')`);
+  assert.deepEqual(await pickedNames(), ['range-01', 'range-02', 'range-03', 'range-04', 'range-05']);
+  await clickText('.list-head button', '取消选择');
+  console.log('PASS selecting contests: clicks select while selecting, Shift ranges across pages, Ctrl starts and the arrow opens');
 } finally {
   if (send) await Promise.race([send('Browser.close').catch(() => {}), delay(500)]);
   socket?.close(); browser.kill(); app.stop();

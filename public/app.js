@@ -231,6 +231,16 @@ function selectAllBox(selected, total, onSelectAll, onClear, label, attrs = {}) 
   return box;
 }
 
+// Toggles one item of a list. With Shift, every item from the previous click (`anchor`) to this one, in the
+// order shown, takes the new state of the clicked item. Returns the next anchor.
+function rangeToggle(selection, order, anchor, id, shift) {
+  const on = !selection.has(id), from = shift && anchor != null ? order.indexOf(anchor) : -1, to = order.indexOf(id);
+  const range = from >= 0 && to >= 0 ? order.slice(Math.min(from, to), Math.max(from, to) + 1) : [id];
+  for (const item of range) if (on) selection.add(item); else selection.delete(item);
+  return id;
+}
+const noShiftSelect = event => { if (event.shiftKey) event.preventDefault(); }; // Shift+click must not select page text
+
 function switchEl(checked, onchange, disabled) {
   const input = h('input', { type: 'checkbox', checked, disabled, onchange: () => onchange(input.checked) });
   return h('label', { class: 'switch' }, input, h('span'));
@@ -366,7 +376,7 @@ async function route() {
       const [, a, b, c] = parts;
       if (!a) return await renderAdminContests();
       if (a === 'page') return await renderAdminContests(Math.max(1, Number.parseInt(b, 10) || 1));
-      if (a === 'statistics') return await renderStatistics(hashList(query, 'contests'));
+      if (a === 'statistics') return await renderStatistics(hashList(query, 'contests'), hashList(query, 'group')[0] ?? '');
       if (a === 'tags') return await renderTags();
       if (a === 'presets') return await renderPresets();
       if (a === 'new') return await renderContestForm(null);
@@ -1149,6 +1159,7 @@ async function renderBoard(id) {
   let showAbsent = true; // contestants who have not confirmed entry
   let groupFilter = '';
   const picked = new Set(); // contestants selected for extra time
+  let anchor = null; // the last contestant clicked, for Shift ranges
   const main = shell('contests');
   const body = h('div');
   main.appendChild(body);
@@ -1223,8 +1234,8 @@ async function renderBoard(id) {
         h('th', { class: 'cell' }, '提前结束'), h('th', { class: 'cell' }, '延时'))),
       h('tbody', null, rows.map((r) => h('tr', { 'data-user': r.username, class: r.joinedAt ? '' : 'absent' },
         h('td', { class: 'pick' }, h('input', { type: 'checkbox', 'data-pick': r.id, 'aria-label': '选择 ' + r.username,
-          checked: picked.has(r.id), disabled: !r.canExtend, title: r.canExtend ? '' : '已结束比赛，不能修改延时',
-          onchange: (e) => { e.target.checked ? picked.add(r.id) : picked.delete(r.id); render(); } })),
+          checked: picked.has(r.id), disabled: !r.canExtend, title: r.canExtend ? '' : '已结束比赛，不能修改延时', onmousedown: noShiftSelect,
+          onclick: (e) => { anchor = rangeToggle(picked, rows.filter(x => x.canExtend).map(x => x.id), anchor, r.id, e.shiftKey); render(); } })),
         h('td', { class: 'mono' }, r.username, r.joinedAt ? null : h('span', { class: 'muted small', title: '尚未确认参加' }, ' 未参加'),
           r.folder && r.folder !== r.username && r.folder !== r.realName ? h('div', { class: 'muted small', 'data-folder': r.id, title: '导出和 LemonServer 中的文件夹名' }, r.folder) : null,
           r.folderError ? h('div', { class: 'danger-text small' }, r.folderError) : null), h('td', null, r.realName),
@@ -1364,6 +1375,7 @@ async function adminSource(c, r, p) {
 async function renderUsers() {
   let [users, groups] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/groups')]);
   const sel = new Set();
+  let anchor = null; // the last user clicked, for Shift ranges
   let query = '';
   let groupFilter = '';
   const main = shell('users');
@@ -1426,7 +1438,8 @@ async function renderUsers() {
           () => { list.forEach(u => sel.add(u.id)); render(); }, () => { list.forEach(u => sel.delete(u.id)); render(); }, '选择全部列出的用户')),
         h('th', null, '用户名'), h('th', null, '姓名'), h('th', null, '分组'), h('th', { style: { width: '80px' } }))),
       h('tbody', null, list.map((u) => h('tr', null,
-        h('td', { class: 'pick' }, h('input', { type: 'checkbox', 'aria-label': '选择 ' + u.username, checked: sel.has(u.id), onchange: (e) => { e.target.checked ? sel.add(u.id) : sel.delete(u.id); render(); } })),
+        h('td', { class: 'pick' }, h('input', { type: 'checkbox', 'aria-label': '选择 ' + u.username, checked: sel.has(u.id), onmousedown: noShiftSelect,
+          onclick: (e) => { anchor = rangeToggle(sel, list.map(x => x.id), anchor, u.id, e.shiftKey); render(); } })),
         h('td', { class: 'mono' }, u.username),
         h('td', null, u.realName),
         h('td', null, h('div', { class: 'flex' }, u.groups.map((g) => h('span', { class: 'chip' }, gname(g))))),

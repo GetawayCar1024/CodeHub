@@ -3,7 +3,7 @@
 // ============================================================ contest list (admin and contestants)
 
 let catalogView;
-const newCatalogView = () => ({ session: S.signIn, q: '', tags: new Set(), group: '', linked: '', picked: new Set() });
+const newCatalogView = () => ({ session: S.signIn, q: '', tags: new Set(), group: '', linked: '', picked: new Set(), anchor: null });
 
 async function renderCatalog(admin, page) {
   if (!catalogView || catalogView.session !== S.signIn) catalogView = newCatalogView();
@@ -53,6 +53,18 @@ async function renderCatalog(admin, page) {
       state.picked = new Set(ids); draw(true);
     } catch (error) { fail(error); }
   };
+  const clearPicked = () => { state.picked.clear(); state.anchor = null; draw(true); };
+  // Shift ranges follow the order of every match, so they also reach back to a click on another page.
+  async function pick(id, shift) {
+    let order = result.contests.map(c => c.id);
+    if (shift && state.anchor !== null && !order.includes(state.anchor)) {
+      const query = params({ ids: 1 }).toString();
+      try { order = (await api('GET', endpoint + '?' + query)).ids; } catch (error) { return fail(error); }
+      if (catalogView !== state || !main.isConnected || params({ ids: 1 }).toString() !== query) return;
+    }
+    state.anchor = rangeToggle(state.picked, order, state.anchor, id, shift);
+    draw(true);
+  }
   function draw(force = false) {
     if (!result) return;
     const key = JSON.stringify({ ...result, serverTime: 0 }) + [...state.picked].join('\n');
@@ -61,22 +73,26 @@ async function renderCatalog(admin, page) {
     const picked = state.picked, list = result.contests;
     count.textContent = `共 ${result.total} 场`;
     const head = admin && result.total ? h('div', { class: 'row list-head' },
-      selectAllBox(picked.size, result.total, selectAll, () => { picked.clear(); draw(true); }, picked.size ? '取消选择' : `选择全部 ${result.total} 场`),
+      selectAllBox(picked.size, result.total, selectAll, clearPicked, picked.size ? '取消选择' : `选择全部 ${result.total} 场`),
       h('span', { class: picked.size ? '' : 'muted' }, picked.size ? `已选 ${picked.size} 场` : `全选 ${result.total} 场`),
+      picked.size ? h('span', { class: 'muted small' }, '点击比赛选择，Shift 连选') : null,
       h('div', { class: 'grow' }),
       picked.size ? [
         h('button', { class: 'small primary', 'data-statistics': '', onclick: () => go(listHash('#/admin/statistics', 'contests', [...picked])) }, '统计成绩'),
         h('button', { class: 'small', 'data-fetch-selected': '', onclick: async () => { await fetchResultsBatch([...picked]); load(true); } }, '获取成绩'),
         h('button', { class: 'small', 'data-tag-selected': '', onclick: () => batchTagsDialog([...picked], tags, () => load(true)) }, '标签…'),
-        h('button', { class: 'small plain', onclick: () => { picked.clear(); draw(true); } }, '取消选择'),
+        h('button', { class: 'small plain', onclick: clearPicked }, '取消选择'),
       ] : null) : null;
     const tagName = new Map(tags.map(t => [t.id, t.name]));
     const rows = list.map(c => {
-      const linked = admin ? !!c.lemon?.contest : c.linked;
-      const visit = () => c.historyBlocked ? toast('正在参加严格模式比赛，暂时不能查看历史比赛', true) : go((admin ? '#/admin/c/' : '#/c/') + enc(c.id));
-      return h('div', { class: 'row link' + (picked.has(c.id) ? ' picked' : ''), 'data-contest': c.id, 'aria-disabled': !!c.historyBlocked, onclick: visit },
+      const linked = admin ? !!c.lemon?.contest : c.linked, open = (admin ? '#/admin/c/' : '#/c/') + enc(c.id);
+      const visit = () => c.historyBlocked ? toast('正在参加严格模式比赛，暂时不能查看历史比赛', true) : go(open);
+      // While contests are selected a click selects; Shift adds a range and Ctrl/⌘ starts a selection.
+      const click = event => admin && (picked.size || event.shiftKey || event.ctrlKey || event.metaKey) ? pick(c.id, event.shiftKey) : visit();
+      return h('div', { class: 'row link' + (picked.has(c.id) ? ' picked' : ''), 'data-contest': c.id, 'aria-disabled': !!c.historyBlocked, onclick: click,
+        onmousedown: admin ? noShiftSelect : null },
         admin ? h('input', { type: 'checkbox', checked: picked.has(c.id), 'aria-label': '选择 ' + c.name,
-          onclick: e => e.stopPropagation(), onchange: e => { if (e.target.checked) picked.add(c.id); else picked.delete(c.id); draw(true); } }) : null,
+          onclick: event => { event.stopPropagation(); pick(c.id, event.shiftKey); } }) : null,
         h('div', { class: 'grow' },
           h('div', { class: 'name' }, h('span', null, c.title),
             admin && c.title !== c.name ? h('span', { class: 'muted small' }, c.name) : null,
@@ -85,7 +101,8 @@ async function renderCatalog(admin, page) {
           h('div', { class: 'muted small' }, fmtRange(c.startTime, c.endTime) + (admin ? ` · ${c.problems.length} 题 · ${c.submissions} 份提交` : ''))),
         admin && linked ? h('span', { class: 'badge blue', title: c.lemon.contest }, 'LemonServer') : null,
         h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.historyBlocked ? '暂不可查看' : !admin && c.phase === 'ended' && !c.joinedAt ? '未参加' : PHASE[c.phase]),
-        h('span', { class: 'chev' }, '›'));
+        admin ? h('a', { class: 'chev', href: open, title: '打开比赛', 'aria-label': '打开 ' + c.name, onclick: event => event.stopPropagation() }, '›')
+          : h('span', { class: 'chev' }, '›'));
     });
     put(listBox, list.length ? h('div', { class: 'group contest-list' }, head, rows)
       : h('div', { class: 'card empty' }, filtered() ? '没有符合条件的比赛' : admin ? '还没有比赛，点“新建比赛”开始' : '当前没有比赛'),
@@ -107,7 +124,7 @@ async function renderCatalog(admin, page) {
   function changed() {
     clearTimeout(timer);
     if (!main.isConnected) return;
-    state.picked.clear(); clear.classList.toggle('hidden', !filtered());
+    state.picked.clear(); state.anchor = null; clear.classList.toggle('hidden', !filtered());
     if (page !== 1) go(root); else load(true);
   }
   if (admin) {
@@ -286,7 +303,8 @@ function importCodeDialog(c, reload) {
 
 // ============================================================ statistics of several contests
 
-async function renderStatistics(ids) {
+// `group` (a group ID, or '' for everyone) is part of the address: #/admin/statistics?contests=a,b&group=3
+async function renderStatistics(ids, group = '') {
   const main = shell('contests');
   const back = h('a', { class: 'btn', href: '#/admin' }, '返回比赛');
   if (!ids.length) {
@@ -294,26 +312,39 @@ async function renderStatistics(ids) {
       h('div', { class: 'card empty' }, '在比赛列表中勾选比赛后点“统计成绩”'));
     return;
   }
-  const query = ids.map(id => 'contest=' + enc(id)).join('&');
-  let result = await api('GET', '/api/admin/statistics?' + query);
+  const groups = await api('GET', '/api/admin/groups');
+  if (!groups.some(g => String(g.id) === group)) group = ''; // e.g. deleted since: count everyone
+  const query = () => ids.map(id => 'contest=' + enc(id)).join('&') + (group ? '&group=' + enc(group) : '');
+  let result = await api('GET', '/api/admin/statistics?' + query());
   if (!main.isConnected) return;
-  let method = result.method, order = 'standard', direction = -1, columns = [], sorted = [];
+  let method = result.method, order = 'standard', direction = -1, columns = [], sorted = [], serial = 0;
   const sub = h('span', { class: 'muted' }), notices = h('div'), table = h('div', { class: 'table-wrap score-report' }), note = h('div', { class: 'section-foot' });
   const refresh = h('button', { 'data-refresh-results': '', onclick: async () => {
     refresh.disabled = true;
     try { await fetchResultsBatch(result.contests.filter(c => c.linked).map(c => c.id)); await reload(); } finally { refresh.disabled = false; }
   } }, '更新成绩');
-  const reload = async () => { result = await api('GET', '/api/admin/statistics?' + query); draw(); };
+  const reload = async () => {
+    const request = ++serial, next = await api('GET', '/api/admin/statistics?' + query());
+    if (request === serial && main.isConnected) { result = next; draw(); }
+  };
+  const groupName = () => groups.find(g => String(g.id) === group)?.name;
   const exportCsv = h('button', { 'data-export-statistics': '', onclick: async () => {
     try {
       const { tableText } = await import('./table-text.js');
       const lines = [columns.map(c => c.group ? `${c.group} ${c.label}` : c.label), ...sorted.map(r => columns.map(c => round(c.value(r))))];
-      downloadBlob(new Blob([tableText(lines)], { type: 'text/csv;charset=utf-8' }), `成绩统计-${method === 'z' ? 'Z分数' : '最高分折百'}.csv`);
+      downloadBlob(new Blob([tableText(lines)], { type: 'text/csv;charset=utf-8' }),
+        `成绩统计-${group ? groupName() + '-' : ''}${method === 'z' ? 'Z分数' : '最高分折百'}.csv`);
     } catch (error) { fail(error); }
   } }, '导出 CSV');
+  // Changing whom to count keeps the chosen method and order; the address follows without reloading the page.
+  const who = h('select', { 'aria-label': '统计对象', 'data-stat-group': '', onchange: async () => {
+    group = who.value;
+    history.replaceState(null, '', listHash('#/admin/statistics', 'contests', ids) + (group ? '&group=' + enc(group) : ''));
+    try { await reload(); } catch (error) { fail(error); }
+  } }, h('option', { value: '' }, '所有人'), groups.map(g => h('option', { value: g.id, selected: String(g.id) === group }, g.name)));
   const mode = h('div');
   append(main, h('div', { class: 'page-head' }, h('h2', null, '成绩统计'), sub, h('div', { class: 'right' }, refresh, exportCsv, back)),
-    h('div', { class: 'toolbar' }, h('span', { class: 'muted' }, '标准分'), mode), notices, table, note);
+    h('div', { class: 'toolbar' }, h('span', { class: 'muted' }, '统计对象'), who, h('span', { class: 'muted toolbar-gap' }, '标准分'), mode), notices, table, note);
   const round = n => typeof n === 'number' ? Number(n.toFixed(3)) : n;
   function draw() {
     const withResults = result.contests.filter(c => c.fetchedAt);
@@ -340,8 +371,11 @@ async function renderStatistics(ids) {
       return direction * (typeof x === 'number' ? x - y : x.localeCompare(y, 'zh-CN', { numeric: true })) || a.username.localeCompare(b.username, 'zh-CN', { numeric: true });
     });
     note.textContent = (method === 'z' ? 'Z 分数 =（得分 − 该场平均分）÷ 该场标准差' : '最高分折百 = 得分 ÷ 该场最高分 × 100') +
-      '；标均为各场标准分的平均。只计有成绩的场次，缺考不计。';
-    if (!withResults.length) { put(table, h('div', { class: 'empty' }, '所选比赛还没有成绩')); return; }
+      '；标均为各场标准分的平均。只计有成绩的场次，缺考不计。' + (group ? '各场的平均分、标准差和最高分只按该分组计算。' : '');
+    if (!withResults.length || !result.rows.length) {
+      put(table, h('div', { class: 'empty' }, withResults.length && group ? `${groupName()}在所选比赛中没有成绩` : '所选比赛还没有成绩'));
+      return;
+    }
     const header = c => h('th', { scope: 'col', class: c.group ? '' : 'sum', 'aria-sort': c.key !== order ? 'none' : direction > 0 ? 'ascending' : 'descending' },
       h('button', { class: 'table-sort', 'data-stat-sort': c.key, onclick: () => {
         direction = order === c.key ? -direction : ['username', 'realName'].includes(c.key) ? 1 : -1; order = c.key; draw();

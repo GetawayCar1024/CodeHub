@@ -577,11 +577,14 @@ export function setupAdminRoutes(router, ctx) {
   // Reads the results of the linked LemonServer contest into CodeHub (read-only on LemonServer)
   route('POST', '/api/admin/contests/:id/results', (req, res, p) => fetchResults(ctx, getContest(p.id)));
 
-  // ?contest=A&contest=B: the stored results of several contests, in the order they took place
+  // ?contest=A&contest=B: the stored results of several contests, in the order they took place;
+  // &group=3 counts only the members of that group
   route('GET', '/api/admin/statistics', req => {
     const ids = [...new Set(req.query.getAll('contest'))];
     if (!ids.length || ids.length > 500) fail(400, '请选择 1–500 场比赛');
-    return contestStatistics(ctx, [...new Set(ids.map(getContest))].sort((a, b) => a.startTime - b.startTime || collator.compare(a.name, b.name)));
+    const group = req.query.get('group') ? Number(req.query.get('group')) : null;
+    if (group !== null && !data.groups.some(g => g.id === group)) fail(404, '分组不存在');
+    return contestStatistics(ctx, [...new Set(ids.map(getContest))].sort((a, b) => a.startTime - b.startTime || collator.compare(a.name, b.name)), group);
   });
 
   route('DELETE', '/api/admin/contests/:id/downzip', (req, res, p) => {

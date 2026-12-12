@@ -240,3 +240,20 @@ test('statistics use the stored results in contest order, count zeros, skip abse
   const student = await call('POST', '/api/login', { username: 'alice', password: 'p' });
   await call('GET', '/api/admin/statistics?contest=A', undefined, 403, student);
 });
+
+test('statistics can count one group only, which also sets each contest mean, deviation and top score', async t => {
+  const { call, group, other, lemon } = await fixture(t);
+  lemon.remote.D = { name: 'D', tasks: [{ sourceFileName: 'sum' }], contestants: [person('alice', 100), person('bob', 50), person('other', 0)] };
+  await call('POST', base, { ...past, name: 'D', lemon: { contest: 'D' } });
+  await call('POST', `${base}/D/results`);
+  const everyone = await call('GET', '/api/admin/statistics?contest=D');
+  assert.deepEqual([everyone.group, everyone.rows.map(r => r.username), everyone.contests[0].count, everyone.contests[0].mean], [null, ['alice', 'bob', 'other'], 3, 50]);
+  const mine = await call('GET', `/api/admin/statistics?contest=D&group=${group}`);
+  assert.deepEqual([mine.group, mine.rows.map(r => r.username)], [group, ['alice', 'bob']]);
+  assert.deepEqual([mine.contests[0].count, mine.contests[0].mean, mine.contests[0].deviation, mine.contests[0].max], [2, 75, 25, 100]);
+  assert.deepEqual(mine.rows.map(r => r.scores[0]), [{ score: 100, z: 1, percent: 100 }, { score: 50, z: -1, percent: 50 }]);
+  const alone = await call('GET', `/api/admin/statistics?contest=D&group=${other}`);
+  assert.deepEqual(alone.rows.map(r => [r.username, r.meanZ, r.meanPercent]), [['other', 0, 0]]);
+  await call('GET', '/api/admin/statistics?contest=D&group=999', undefined, 404);
+  await call('GET', '/api/admin/statistics?contest=D&group=abc', undefined, 404);
+});
