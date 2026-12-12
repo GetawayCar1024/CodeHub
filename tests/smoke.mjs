@@ -74,7 +74,7 @@ async function waitFor(what, fn, timeout = 60000) {
 try {
   const admin = client();
   const st = await admin('GET', '/api/status');
-  assert.equal(st.version, '0.1.17');
+  assert.equal(st.version, '0.1.18');
   assert.equal(st.user, null);
 
   step('admin login, CSRF header');
@@ -296,9 +296,10 @@ try {
     const res = await lemon('GET', C, { token: lemonKey });
     const scores = Object.fromEntries(res.contestants.map((x) => [x.name, x.totalScore]));
     assert.deepEqual(scores, { 张三: 75, 'SC-00002': 75 });
-    const ended = app.ctx.contest(A.id);
-    await admin('PUT', '/api/admin/contests/' + A.id, { endTime: ended.endTime + 60000 }, { expect: 409 });
-    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime, endTime: ended.endTime, title: '测试考试' });
+    // the final results are kept in CodeHub
+    const stored = await waitFor('stored results', async () => (await admin('GET', '/api/admin/contests/' + A.id)).results);
+    assert.deepEqual([stored.matched, stored.unmatched], [2, 0]);
+    await admin('PUT', '/api/admin/contests/' + A.id, { title: '测试考试' });
   } else {
     await admin('PUT', '/api/admin/contests/' + A.id, { endTime: Date.now() + 500 });
     await sleep(700);
@@ -308,12 +309,12 @@ try {
   assert.deepEqual((await u1('GET', '/api/contests')).contests.map(c => [c.id, c.phase]), [[A.id, 'ended']]);
   assert.equal((await u1('GET', `/api/contests/${A.id}`)).password, '456');
   {
-    const ended = app.ctx.contest(A.id);
-    await admin('PUT', '/api/admin/contests/' + A.id, { endTime: ended.endTime + 60000 }, { expect: 409 });
-    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime - 60000 });
+    // every setting can still be corrected after the contest
+    const { startTime, endTime, earlyMinutes, downZipReleaseMinutes } = app.ctx.contest(A.id);
+    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: startTime - 60000 });
     await admin('PUT', '/api/admin/contests/' + A.id, { earlyMinutes: 10, downZipReleaseMinutes: 10 });
-    await admin('PUT', '/api/admin/contests/' + A.id, { earlyMinutes: ended.earlyMinutes });
-    await admin('PUT', '/api/admin/contests/' + A.id, { startTime: ended.startTime, endTime: ended.endTime });
+    await admin('PUT', '/api/admin/contests/' + A.id, { startTime, endTime, earlyMinutes, downZipReleaseMinutes });
+    assert.equal(app.ctx.contest(A.id).startTime, startTime);
   }
   await u1('POST', `/api/contests/${A.id}/submit`, { problem: 'aplusb', code: AC }, { expect: 403 });
   const s = await admin('GET', `/api/admin/contests/${A.id}/source/${byName['SC-00001'].id}/aplusb`);
@@ -326,7 +327,7 @@ try {
   Object.assign(A, await admin('PUT', '/api/admin/contests/' + A.id, { name: '测试赛2' }));
   assert.ok(fs.existsSync(path.join(dataDir, 'submissions', '测试赛2', 'SC-00001', 'aplusb.cpp')));
   if (LEMON) {
-    step('archive edits and statistics preserve original LemonServer files and results');
+    step('post-contest edits stay in CodeHub; fetched results feed the statistics');
     const C = '/api/contests/' + lemonContest;
     const before = await lemon('GET', C, { token: lemonKey });
     const beforeRename = structuredClone(app.ctx.data.submissions[A.id]);
@@ -338,7 +339,9 @@ try {
     assert.equal((await admin('GET', `/api/admin/contests/${A.id}/source/${byName['SC-00001'].id}/sum`)).code, WA);
     await admin('PUT', '/api/admin/contests/' + A.id, { folderFormat: 'te{id:3}st' });
     await app.ctx.lemon.tick();
-    const stats = await admin('POST', '/api/admin/contest-statistics', { ids: [A.id] });
+    const fetched = await admin('POST', `/api/admin/contests/${A.id}/results`);
+    assert.deepEqual([fetched.matched, fetched.unmatched], [2, 0]);
+    const stats = await admin('GET', '/api/admin/statistics?contest=' + encodeURIComponent(A.id));
     assert.deepEqual(stats.rows.map(r => [r.username, r.average, r.meanZ]), [['SC-00001', 75, 0], ['SC-00002', 75, 0]]);
     assert.deepEqual((await lemon('GET', C, { token: lemonKey })).contestants, before.contestants);
     assert.equal(fs.readFileSync(path.join(LEMON_ROOT, lemonContest, 'source', '张三', 'aplusb.cpp'), 'utf8'), WA);

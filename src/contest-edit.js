@@ -33,6 +33,11 @@ function problemRenames(contest, next, rows) {
   return renames;
 }
 
+// Stored LemonServer results follow renamed problems, like the submissions do.
+const renameKeys = (map, renames) => Object.fromEntries(Object.entries(map || {}).map(([key, value]) => [renames.get(key) || key, value]));
+const renameResults = (results, renames) => ({ ...results, fullScores: renameKeys(results.fullScores, renames),
+  users: Object.fromEntries(Object.entries(results.users).map(([uid, row]) => [uid, { ...row, scores: renameKeys(row.scores, renames) }])) });
+
 function entry(file) {
   try { return fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
@@ -56,7 +61,9 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
   const layoutChanged = !!contest.subFolder !== !!next.subFolder;
   const filesChanged = renames.size || layoutChanged;
   const rt = ctx.lemon.rt(contest);
-  const linkChanged = contest.lemon?.contest !== next.lemon?.contest || !!contest.lemon?.readOnly !== !!next.lemon?.readOnly;
+  const linkChanged = (contest.lemon?.contest || '') !== (next.lemon?.contest || '');
+  // the times may change in the same edit; the LemonServer state is still stored under the old name
+  const syncing = ctx.lemon.syncing({ ...next, id: contest.id });
   if ((filesChanged || folderChanged || linkChanged) && (rt.busy || rt.uploads || rt.tasksUpdating))
     fail(409, '正在同步或评测，请完成后再修改文件名');
 
@@ -122,14 +129,14 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
     }
   }
   const nextPending = pending || {};
-  if (ctx.lemon.canSync(next)) {
+  if (syncing) {
     for (const [uid, problems] of Object.entries(oldSubmissions || {}))
       for (const from of Object.keys(problems))
         if (layoutChanged || renames.has(from)) nextPending[uid + '|' + (renames.get(from) || from)] = Date.now() + Math.random();
   }
 
   const undo = [];
-  const nextState = ctx.lemon.canSync(next) && filesChanged ? { ...ctx.lemon.state(contest), finalDone: false } : null;
+  const nextState = syncing && filesChanged ? { ...ctx.lemon.state(contest), finalDone: false } : null;
   const move = (from, to) => { fs.renameSync(from, to); undo.push(() => fs.renameSync(to, from)); };
   try {
     for (const item of moves) {
@@ -156,11 +163,9 @@ export function commitContestEdit(ctx, contest, next, rows, preserveSubmittedPro
     }
     Object.assign(contest, next);
     if (submissions) data.submissions[id] = submissions;
-    if (filesChanged && (oldPending || ctx.lemon.canSync(contest))) data.lemonPending[id] = nextPending;
+    if (renames.size && data.contestResults[id]) data.contestResults[id] = renameResults(data.contestResults[id], renames);
+    if (filesChanged && (oldPending || syncing)) data.lemonPending[id] = nextPending;
     if (nextState) data.lemonState[id] = nextState;
-    if (oldContest.lemon?.contest !== next.lemon?.contest && (!next.lemon?.contest || next.lemon.readOnly)) {
-      delete data.lemonState[id]; delete data.lemonPending[id];
-    }
     if (folderChanged) for (const key of contestStateKeys) if (Object.hasOwn(data[key], id)) {
       data[key][next.id] = data[key][id]; delete data[key][id];
     }

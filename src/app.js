@@ -28,6 +28,8 @@ const DEFAULTS = {
     maxCodeKiB: 256,
     manual: null,
     lemon: { url: '', publicUrl: '', apiKey: '' },
+    contestTagMatch: 'all', // several selected tags: contests with all of them, or with any
+    statisticsMethod: 'z', // standard score shown first: z (z-score) or percent (of the top score)
   },
   nextId: { user: 1, group: 1, contest: 1 },
   users: [],
@@ -42,6 +44,7 @@ const DEFAULTS = {
   sessions: {},
   lemonState: {},
   lemonPending: {},
+  contestResults: {}, // contest id -> results last read from LemonServer (see contest-results.js)
 };
 
 const MIME = {
@@ -104,6 +107,11 @@ export function createApp({ dataDir, resetAdmin = false, log = console.log }) {
   }
   ctx.lemon = new LemonLink(ctx);
   migrateFolderFormats(ctx);
+  // 0.1.17 marked links of past contests read-only: they keep only reading results.
+  for (const c of data.contests) if (c.lemon && 'readOnly' in c.lemon) {
+    if (c.lemon.readOnly && c.lemon.contest) ctx.lemon.state(c).resultsOnly = true;
+    delete c.lemon.readOnly;
+  }
   store.flush();
 
   ctx.newSession = (res, user) => {

@@ -38,8 +38,8 @@ jobs:
       - name: Login layout regression
         run: node tests/login-layout.mjs
 
-      - name: Participation, persistence, archives and score statistics
-        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs tests/archives.mjs
+      - name: Participation, persistence, contest catalog and score statistics
+        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs tests/contest-catalog.mjs
 
       - name: Shared LemonServer contests and folder names
         run: node --test tests/lemon-sharing.mjs tests/folder-names.mjs
@@ -94,8 +94,8 @@ jobs:
       - name: Login layout regression
         run: node tests/login-layout.mjs
 
-      - name: Participation, persistence, archives and score statistics
-        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs tests/archives.mjs
+      - name: Participation, persistence, contest catalog and score statistics
+        run: node --test tests/participation.mjs tests/reliability.mjs tests/contest-presets.mjs tests/contest-catalog.mjs
 
       - name: Shared LemonServer contests and folder names
         run: node --test tests/lemon-sharing.mjs tests/folder-names.mjs

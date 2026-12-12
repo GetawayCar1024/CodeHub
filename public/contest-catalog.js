@@ -1,156 +1,359 @@
 'use strict';
 
+// ============================================================ contest list (admin and contestants)
+
 let catalogView;
+const newCatalogView = () => ({ session: S.signIn, q: '', tags: new Set(), group: '', linked: '', picked: new Set() });
 
 async function renderCatalog(admin, page) {
-  if (!catalogView || catalogView.session !== S.signIn) catalogView = { session: S.signIn, q: '', tag: '', group: '', linked: '', picked: new Set() };
+  if (!catalogView || catalogView.session !== S.signIn) catalogView = newCatalogView();
   const state = catalogView, root = admin ? '#/admin' : '#/', endpoint = admin ? '/api/admin/contests' : '/api/contests';
   const href = p => p > 1 ? (admin ? '#/admin/page/' : '#/page/') + p : root;
   const main = shell(admin ? 'contests' : null);
   if (!admin) main.classList.add('narrow');
-  let tags = [], groups = [], result, serial = 0, timer;
-  const count = h('span', { class: 'muted' }), entries = h('div'), bulk = h('div');
-  const search = h('input', { type: 'search', value: state.q, placeholder: '搜索比赛名、标题、标签或组别', 'aria-label': '搜索比赛',
-    oninput: () => { state.q = search.value; clearTimeout(timer); serial++; timer = setTimeout(change, 150); } });
-  const filter = (key, label) => h('select', { 'aria-label': label, onchange: e => { state[key] = e.target.value; change(); } });
-  const tagFilter = filter('tag', '按标签筛选'), groupFilter = filter('group', '按组别筛选'), linkFilter = filter('linked', '按 LemonServer 关联筛选');
-  const options = (select, key, label, choices) => {
-    put(select, h('option', { value: '' }, label), choices.map(o => h('option', { value: o.id }, o.name)));
-    select.value = state[key];
+  let tags = [], groups = [], tagMatch = 'all', result, shown = '', serial = 0, timer;
+  const count = h('span', { class: 'muted' }), listBox = h('div'), tagBox = h('div', { class: 'tag-filter' });
+  const search = h('input', { type: 'search', class: 'search', value: state.q, placeholder: '搜索比赛名、标题、标签或组别', 'aria-label': '搜索比赛',
+    oninput: () => { state.q = search.value; clearTimeout(timer); timer = setTimeout(changed, 200); } });
+  const choose = (key, label) => h('select', { 'aria-label': label, onchange: e => { state[key] = e.target.value; changed(); } });
+  const groupFilter = choose('group', '按组别筛选'), linkFilter = choose('linked', '按 LemonServer 关联筛选');
+  const clear = h('button', { class: 'small plain', onclick: () => {
+    Object.assign(state, { q: '', group: '', linked: '' }); state.tags.clear(); search.value = ''; drawFilters(); changed();
+  } }, '清除筛选');
+  const filtered = () => !!(state.q.trim() || state.tags.size || state.group || state.linked);
+  const params = extra => {
+    const query = new URLSearchParams({ q: state.q, group: state.group, linked: state.linked, ...extra });
+    for (const id of state.tags) query.append('tag', id);
+    return query;
   };
-  const drawFilters = () => {
-    options(tagFilter, 'tag', '全部标签', tags);
+  function drawFilters() {
+    const options = (select, key, label, list) => {
+      put(select, h('option', { value: '' }, label), list.map(o => h('option', { value: o.id }, o.name)));
+      select.value = state[key];
+    };
+    for (const id of [...state.tags]) if (!tags.some(t => t.id === id)) state.tags.delete(id);
     options(groupFilter, 'group', '全部组别', [{ id: 'open', name: '不限组别的比赛' }, ...groups]);
-    options(linkFilter, 'linked', '所有关联状态', [{ id: 'yes', name: '已关联 LemonServer' }, { id: 'no', name: '未关联 LemonServer' }]);
+    options(linkFilter, 'linked', '全部关联状态', [{ id: 'yes', name: '已关联 LemonServer' }, { id: 'no', name: '未关联 LemonServer' }]);
+    put(tagBox, tags.length ? [h('span', { class: 'filter-label' }, '标签'), tags.map(t => h('button', {
+      type: 'button', class: 'chip' + (state.tags.has(t.id) ? ' on' : ''), 'aria-pressed': String(state.tags.has(t.id)), 'data-tag-filter': t.id,
+      onclick: () => { if (!state.tags.delete(t.id)) state.tags.add(t.id); drawFilters(); changed(); } }, t.name)),
+      state.tags.size > 1 ? h('span', { class: 'muted small' }, tagMatch === 'any' ? '满足任一' : '同时满足') : null] : null);
+    clear.classList.toggle('hidden', !filtered());
+  }
+  append(main,
+    h('div', { class: 'page-head' }, h('h2', null, '比赛'), count,
+      admin ? h('div', { class: 'right' }, h('button', { class: 'primary', onclick: () => go('#/admin/new') }, '新建比赛')) : null),
+    h('div', { class: 'filters' }, search,
+      h('div', { class: 'filter-row' }, tagBox, h('div', { class: 'grow' }), groupFilter, admin ? linkFilter : null, clear)),
+    listBox);
+
+  const selectAll = async () => {
+    try {
+      const { ids } = await api('GET', endpoint + '?' + params({ ids: 1 }));
+      state.picked = new Set(ids); draw(true);
+    } catch (error) { fail(error); }
   };
-  append(main, h('div', { class: 'page-head' }, h('h2', null, '比赛'), count, admin ? h('div', { class: 'right' },
-    h('button', { onclick: () => manageContestTags(tags, () => { drawFilters(); load(); }) }, '管理标签'),
-    h('button', { class: 'primary', onclick: () => go('#/admin/new') }, '新建比赛')) : null),
-    h('div', { class: 'toolbar catalog-tools' }, search, tagFilter, groupFilter, linkFilter), bulk, entries);
-  function draw() {
+  function draw(force = false) {
     if (!result) return;
-    const list = result.contests, picked = state.picked, eligible = list.filter(c => c.lemon?.contest);
+    const key = JSON.stringify({ ...result, serverTime: 0 }) + [...state.picked].join('\n');
+    if (!force && key === shown) return;
+    shown = key;
+    const picked = state.picked, list = result.contests;
     count.textContent = `共 ${result.total} 场`;
-    put(bulk, admin ? h('div', { class: 'toolbar' },
-      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!eligible.length && eligible.every(c => picked.has(c.id)), disabled: !eligible.length,
-        onchange: e => { for (const c of eligible) e.target.checked ? picked.add(c.id) : picked.delete(c.id); draw(); } }), '选择本页已关联比赛'),
-      picked.size ? h('div', { class: 'bulkbar' }, `已选 ${picked.size} 场`,
-        h('button', { class: 'small primary', 'data-statistics': true, onclick: () => go('#/admin/statistics/' + [...picked].map(enc).join('/')) }, '统计成绩'),
-        h('button', { class: 'small plain', onclick: () => { picked.clear(); draw(); } }, '取消选择')) : null) : null);
-    put(entries, list.length ? h('div', { class: 'group contest-list' }, list.map(c => {
+    const head = admin && result.total ? h('div', { class: 'row list-head' },
+      selectAllBox(picked.size, result.total, selectAll, () => { picked.clear(); draw(true); }, picked.size ? '取消选择' : `选择全部 ${result.total} 场`),
+      h('span', { class: picked.size ? '' : 'muted' }, picked.size ? `已选 ${picked.size} 场` : `全选 ${result.total} 场`),
+      h('div', { class: 'grow' }),
+      picked.size ? [
+        h('button', { class: 'small primary', 'data-statistics': '', onclick: () => go(listHash('#/admin/statistics', 'contests', [...picked])) }, '统计成绩'),
+        h('button', { class: 'small', 'data-fetch-selected': '', onclick: async () => { await fetchResultsBatch([...picked]); load(true); } }, '获取成绩'),
+        h('button', { class: 'small', 'data-tag-selected': '', onclick: () => batchTagsDialog([...picked], tags, () => load(true)) }, '标签…'),
+        h('button', { class: 'small plain', onclick: () => { picked.clear(); draw(true); } }, '取消选择'),
+      ] : null) : null;
+    const tagName = new Map(tags.map(t => [t.id, t.name]));
+    const rows = list.map(c => {
       const linked = admin ? !!c.lemon?.contest : c.linked;
       const visit = () => c.historyBlocked ? toast('正在参加严格模式比赛，暂时不能查看历史比赛', true) : go((admin ? '#/admin/c/' : '#/c/') + enc(c.id));
-      return h('div', { class: 'row link', 'data-contest': c.id, 'aria-disabled': !!c.historyBlocked, onclick: visit },
-        admin ? h('input', { type: 'checkbox', checked: picked.has(c.id), disabled: !linked, 'aria-label': '选择比赛 ' + c.name,
-          onclick: e => e.stopPropagation(), onchange: e => { e.target.checked ? picked.add(c.id) : picked.delete(c.id); draw(); } }) : null,
-        h('div', { class: 'grow' }, h('div', { class: 'name' }, h('button', { class: 'catalog-name', onclick: e => { e.stopPropagation(); visit(); } }, c.title),
-          admin && c.title !== c.name ? h('span', { class: 'muted small' }, c.name) : null,
-          !admin ? h('span', { class: 'muted small' }, c.strict ? '严格模式' : '非严格模式') : null,
-          tags.filter(t => c.tags?.includes(t.id)).map(t => h('span', { class: 'badge' }, t.name))),
-        h('div', { class: 'muted small' }, fmtRange(c.startTime, c.endTime) + (admin ? ` · ${c.problems.length} 题 · ${c.submissions} 份提交` : ''))),
-        admin && linked ? h('span', { class: 'badge blue' }, 'LemonServer') : null,
-        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.archived ? '存档' : c.historyBlocked ? '暂不可查看' : !admin && c.phase === 'ended' && !c.joinedAt ? '未参加' : PHASE[c.phase]),
+      return h('div', { class: 'row link' + (picked.has(c.id) ? ' picked' : ''), 'data-contest': c.id, 'aria-disabled': !!c.historyBlocked, onclick: visit },
+        admin ? h('input', { type: 'checkbox', checked: picked.has(c.id), 'aria-label': '选择 ' + c.name,
+          onclick: e => e.stopPropagation(), onchange: e => { if (e.target.checked) picked.add(c.id); else picked.delete(c.id); draw(true); } }) : null,
+        h('div', { class: 'grow' },
+          h('div', { class: 'name' }, h('span', null, c.title),
+            admin && c.title !== c.name ? h('span', { class: 'muted small' }, c.name) : null,
+            !admin ? h('span', { class: 'muted small' }, c.strict ? '严格模式' : '非严格模式') : null,
+            (c.tags || []).filter(id => tagName.has(id)).map(id => h('span', { class: 'tag' }, tagName.get(id)))),
+          h('div', { class: 'muted small' }, fmtRange(c.startTime, c.endTime) + (admin ? ` · ${c.problems.length} 题 · ${c.submissions} 份提交` : ''))),
+        admin && linked ? h('span', { class: 'badge blue', title: c.lemon.contest }, 'LemonServer') : null,
+        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.historyBlocked ? '暂不可查看' : !admin && c.phase === 'ended' && !c.joinedAt ? '未参加' : PHASE[c.phase]),
         h('span', { class: 'chev' }, '›'));
-    })) : h('div', { class: 'card empty' }, state.q || state.group || state.tag || state.linked ? '没有符合条件的比赛' : '当前没有比赛'),
+    });
+    put(listBox, list.length ? h('div', { class: 'group contest-list' }, head, rows)
+      : h('div', { class: 'card empty' }, filtered() ? '没有符合条件的比赛' : admin ? '还没有比赛，点“新建比赛”开始' : '当前没有比赛'),
     pager(result.page, result.pages, href));
   }
-  async function load() {
+  async function load(force = false) {
     if (!main.isConnected) return;
-    const request = ++serial, params = new URLSearchParams({ page, pageSize: 20, q: state.q, tag: state.tag, group: state.group, linked: state.linked });
+    const request = ++serial;
     try {
-      const r = await api('GET', endpoint + '?' + params);
+      const r = await api('GET', endpoint + '?' + params({ page, pageSize: 20 }));
       if (request !== serial || !main.isConnected || state.session !== S.signIn) return;
       if (r.page !== page) return go(href(r.page));
-      if (!admin) { tags = r.tags; groups = r.groups; drawFilters(); }
-      result = r; draw();
-    } catch (error) { if (request === serial && main.isConnected) put(entries, h('div', { class: 'card danger-text' }, error.message)); }
+      if (!admin) { tags = r.tags; groups = r.groups; tagMatch = r.tagMatch; drawFilters(); }
+      result = r; draw(force);
+    } catch (error) { if (request === serial && main.isConnected) put(listBox, h('div', { class: 'card danger-text' }, error.message)); }
   }
-  function change() { if (!main.isConnected) return; if (page !== 1) go(root); else load(); }
-  if (admin) [tags, groups] = await Promise.all([api('GET', '/api/admin/contest-tags'), api('GET', '/api/admin/groups')]);
+  // The selection belongs to the results of the current filters. A typed search still waiting for its
+  // pause is included in this reload, so it must not clear a selection made afterwards.
+  function changed() {
+    clearTimeout(timer);
+    if (!main.isConnected) return;
+    state.picked.clear(); clear.classList.toggle('hidden', !filtered());
+    if (page !== 1) go(root); else load(true);
+  }
+  if (admin) {
+    let settings;
+    [tags, groups, settings] = await Promise.all([api('GET', '/api/admin/contest-tags'), api('GET', '/api/admin/groups'), api('GET', '/api/admin/settings')]);
+    tagMatch = settings.contestTagMatch;
+  }
   if (!main.isConnected) return;
-  drawFilters(); await load();
-  if (main.isConnected) every(5000, load);
+  drawFilters(); await load(true);
+  if (main.isConnected) every(5000, () => load());
 }
 
-function manageContestTags(tags, changed) {
-  const list = h('div', { class: 'group' });
-  const name = h('input', { class: 'grow', maxlength: 40, 'aria-label': '新标签名', placeholder: '新标签名' });
-  const draw = () => put(list, tags.length ? tags.map(tag => h('div', { class: 'row' }, h('span', { class: 'grow' }, tag.name),
-    h('button', { class: 'small', onclick: () => {
-      const input = h('input', { class: 'full', value: tag.name, maxlength: 40, 'aria-label': '标签名称' });
-      modal('重命名标签', input, [{ label: '取消' }, { label: '保存', primary: true, onClick: async () => {
-        Object.assign(tag, await api('PUT', '/api/admin/contest-tags/' + enc(tag.id), { name: input.value }));
-        draw(); changed();
-      } }]);
-    } }, '改名'))) : h('div', { class: 'row muted' }, '暂无标签'));
-  const form = h('form', { class: 'flex', onsubmit: async e => {
-    e.preventDefault();
-    try { tags.push(await api('POST', '/api/admin/contest-tags', { name: name.value })); name.value = ''; draw(); changed(); }
-    catch (error) { fail(error); }
-  } }, name, h('button', { type: 'submit', class: 'primary' }, '添加标签'));
-  draw(); modal('管理比赛标签', h('div', { class: 'stack' }, list, form), [{ label: '完成' }]);
+// Opens the contest list filtered by one tag.
+function showContestsTagged(id) {
+  catalogView = { ...newCatalogView(), tags: new Set([id]) };
+  go('#/admin');
 }
 
-function archiveImportDialog(c, reload) {
-  const file = h('input', { type: 'file', accept: '.zip', 'aria-label': '存档代码 ZIP' }), report = h('div', { role: 'status' });
-  modal('导入存档代码', h('div', { class: 'stack' },
-    h('p', null, 'ZIP 内按“选手/题目.cpp”或“选手/题目/题目.cpp”存放，可带一层比赛目录。按本场允许的组别匹配账号、姓名或已知文件夹。已有不同代码会保留。'),
-    file, report), [{ label: '关闭' }, { label: '导入', primary: true, onClick: async () => {
+// ============================================================ tags
+
+async function renderTags() {
+  let tags = await api('GET', '/api/admin/contest-tags');
+  const main = shell('tags', h('div', { class: 'page-head' }, h('h2', null, '标签')));
+  main.classList.add('narrow');
+  const name = h('input', { type: 'text', class: 'grow', maxlength: 40, placeholder: '新标签，如：晚练', 'aria-label': '新标签名' });
+  const list = h('div', { 'data-tags-page': '' });
+  const add = h('form', { class: 'card add-row', onsubmit: async event => {
+    event.preventDefault();
+    if (!name.value.trim()) return name.focus();
+    try { tags.push(await api('POST', '/api/admin/contest-tags', { name: name.value })); name.value = ''; draw(); } catch (error) { fail(error); }
+  } }, name, h('button', { type: 'submit', class: 'primary' }, '添加'));
+  const tagRow = tag => {
+    const el = h('div', { class: 'row', 'data-tag': tag.id });
+    const view = () => put(el,
+      h('div', { class: 'grow tag-name' }, tag.name),
+      h('a', { class: 'small', href: '#/admin', title: '查看这些比赛', onclick: event => { event.preventDefault(); showContestsTagged(tag.id); } }, `${tag.contests} 场比赛`),
+      h('button', { class: 'small', onclick: rename }, '改名'),
+      h('button', { class: 'small danger', onclick: remove }, '删除'));
+    const rename = () => {
+      const input = h('input', { type: 'text', class: 'grow', value: tag.name, maxlength: 40, 'aria-label': '标签名称' });
+      const save = async () => {
+        try { Object.assign(tag, await api('PUT', '/api/admin/contest-tags/' + enc(tag.id), { name: input.value })); view(); } catch (error) { fail(error); input.focus(); }
+      };
+      input.addEventListener('keydown', event => { if (event.key === 'Enter') save(); if (event.key === 'Escape') view(); });
+      put(el, input, h('button', { class: 'small primary', onclick: save }, '保存'), h('button', { class: 'small', onclick: view }, '取消'));
+      input.focus(); input.select();
+    };
+    const remove = async () => {
+      const text = tag.contests ? `删除标签“${tag.name}”？${tag.contests} 场比赛会去掉这个标签，比赛本身不变。` : `删除标签“${tag.name}”？`;
+      if (!await confirmBox('删除标签', text, '删除', true)) return;
+      try { await api('DELETE', '/api/admin/contest-tags/' + enc(tag.id)); tags = tags.filter(t => t !== tag); draw(); } catch (error) { fail(error); }
+    };
+    view();
+    return el;
+  };
+  const draw = () => put(list, tags.length ? h('div', { class: 'group' }, tags.map(tagRow)) : h('div', { class: 'card empty' }, '还没有标签'));
+  append(main, add, h('div', { class: 'section-title' }, '全部标签'), list,
+    h('div', { class: 'section-foot' }, '改名对所有比赛生效。在比赛列表中勾选比赛，可以批量添加或移除标签。'));
+  draw();
+  name.focus();
+}
+
+function newTagDialog(onCreated) {
+  const name = h('input', { type: 'text', class: 'full', maxlength: 40, 'aria-label': '新标签名', placeholder: '如：晚练' });
+  const dialog = modal('新建标签', h('form', { onsubmit: event => { event.preventDefault(); dialog.el.querySelector('.modal-foot .primary').click(); } }, name), [
+    { label: '取消' }, { label: '添加', primary: true, onClick: async () => {
+      if (!name.value.trim()) { name.focus(); return false; }
+      onCreated(await api('POST', '/api/admin/contest-tags', { name: name.value }));
+    } },
+  ]);
+}
+
+function batchTagsDialog(ids, tags, done) {
+  if (!tags.length) return toast('还没有标签，请先在“标签”页添加', true);
+  let mode = 'add';
+  const chosen = new Set(), box = h('div', { class: 'flex' });
+  const draw = () => put(box, tags.map(t => h('button', { type: 'button', class: 'chip' + (chosen.has(t.id) ? ' on' : ''), 'aria-pressed': String(chosen.has(t.id)),
+    onclick: () => { if (!chosen.delete(t.id)) chosen.add(t.id); draw(); } }, t.name)));
+  draw();
+  modal(`${ids.length} 场比赛的标签`, h('div', { class: 'stack' }, segmented([['add', '添加'], ['remove', '移除']], mode, v => { mode = v; }), box), [
+    { label: '取消' }, { label: '确定', primary: true, onClick: async () => {
+      if (!chosen.size) { toast('请选择标签', true); return false; }
+      await api('POST', '/api/admin/contest-tags/apply', { contests: ids, [mode]: [...chosen] });
+      toast(mode === 'add' ? '已添加标签' : '已移除标签');
+      done();
+    } },
+  ]);
+}
+
+// ============================================================ presets
+
+const presetFolderText = format => ({ '{name}': '文件夹：姓名', '{username}': '文件夹：用户名' })[format] || '文件夹：' + format;
+const durationText = minutes => minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时` + (minutes % 60 ? ` ${minutes % 60} 分钟` : '');
+
+async function renderPresets() {
+  let [presets, groups, tags] = await Promise.all([api('GET', '/api/admin/contest-presets'), api('GET', '/api/admin/groups'), api('GET', '/api/admin/contest-tags')]);
+  const main = shell('presets', h('div', { class: 'page-head' }, h('h2', null, '预设')));
+  main.classList.add('narrow');
+  const list = h('div', { 'data-presets-page': '' });
+  const names = (ids, all) => ids.map(id => all.find(x => x.id === id)?.name ?? '（已删除）');
+  const presetRow = preset => {
+    const el = h('div', { class: 'row preset-row', 'data-preset': preset.id });
+    const view = () => {
+      const cfg = preset.config;
+      const timing = [`${cfg.startClock} 开始`, durationText(cfg.durationMinutes), `提前 ${cfg.earlyMinutes} 分钟进入`,
+        cfg.downZipReleaseMinutes !== undefined ? `题包提前 ${cfg.downZipReleaseMinutes} 分钟` : null,
+        cfg.passwordReleaseMinutes !== undefined ? `密码提前 ${cfg.passwordReleaseMinutes} 分钟` : null].filter(Boolean);
+      const other = [cfg.strict ? '严格模式' : '非严格模式', cfg.groups.length ? names(cfg.groups, groups).join('、') : '不限组别',
+        cfg.tags?.length ? '标签：' + names(cfg.tags, tags).join('、') : null, presetFolderText(cfg.folderFormat), cfg.subFolder ? '子文件夹' : null].filter(Boolean);
+      put(el, h('div', { class: 'grow' }, h('div', { class: 'name' }, preset.name),
+        h('div', { class: 'muted small' }, timing.join(' · ')), h('div', { class: 'muted small' }, other.join(' · '))),
+      h('button', { class: 'small', onclick: rename }, '改名'),
+      h('button', { class: 'small danger', onclick: remove }, '删除'));
+    };
+    const rename = () => {
+      const input = h('input', { type: 'text', class: 'grow', value: preset.name, maxlength: 64, 'aria-label': '预设名称' });
+      const save = async () => {
+        try { preset = Object.assign(preset, await api('PUT', '/api/admin/contest-presets/' + enc(preset.id), { name: input.value })); view(); } catch (error) { fail(error); input.focus(); }
+      };
+      input.addEventListener('keydown', event => { if (event.key === 'Enter') save(); if (event.key === 'Escape') view(); });
+      put(el, input, h('button', { class: 'small primary', onclick: save }, '保存'), h('button', { class: 'small', onclick: view }, '取消'));
+      input.focus(); input.select();
+    };
+    const remove = async () => {
+      if (!await confirmBox('删除预设', `删除预设“${preset.name}”？用它创建的比赛不受影响。`, '删除', true)) return;
+      try { await api('DELETE', '/api/admin/contest-presets/' + enc(preset.id)); presets = presets.filter(p => p.id !== preset.id); draw(); } catch (error) { fail(error); }
+    };
+    view();
+    return el;
+  };
+  const draw = () => put(list, presets.length ? h('div', { class: 'group' }, presets.map(presetRow))
+    : h('div', { class: 'card empty' }, '还没有预设。在新建或编辑比赛时点“存为预设”。'));
+  append(main, list, h('div', { class: 'section-foot' }, '新建或编辑比赛时可以载入预设；预设不含题目、题包和 LemonServer 设置。'));
+  draw();
+}
+
+// ============================================================ LemonServer results and code
+
+// Reads the results of several contests one by one; closing the dialog stops after the current one.
+async function fetchResultsBatch(ids) {
+  const status = h('p', { role: 'status' }), errors = h('div', { class: 'err-list' });
+  const dialog = modal('获取成绩', h('div', { class: 'stack' }, status, errors), [{ label: '关闭' }]);
+  let done = 0, unlinked = 0;
+  const failed = [];
+  for (const [i, id] of ids.entries()) {
+    if (!dialog.el.isConnected) break;
+    status.textContent = `正在获取 ${i + 1} / ${ids.length}：${id}`;
+    try { await api('POST', `/api/admin/contests/${enc(id)}/results`); done++; }
+    catch (error) { if (error.status === 400) unlinked++; else failed.push(error.message); }
+  }
+  status.textContent = `已获取 ${done} 场` + (unlinked ? `，${unlinked} 场未关联 LemonServer` : '') + (failed.length ? `，${failed.length} 场失败` : '');
+  put(errors, failed.map(text => h('div', null, text)));
+  return done;
+}
+
+function importCodeDialog(c, reload) {
+  const file = h('input', { type: 'file', accept: '.zip', class: 'hidden', 'aria-label': '代码 ZIP' });
+  const chosen = h('span', { class: 'muted' }, '未选择文件');
+  file.addEventListener('change', () => { chosen.textContent = file.files[0]?.name || '未选择文件'; });
+  const report = h('div', { role: 'status' });
+  modal('导入代码', h('div', { class: 'stack' },
+    h('p', { class: 'muted small' }, '按“选手/题目.cpp”存放，可多一层比赛或题目文件夹；按本场选手的账号、姓名或文件夹名匹配。已有的不同代码不会被覆盖。'),
+    h('div', { class: 'flex' }, h('button', { type: 'button', onclick: () => file.click() }, '选择 ZIP'), chosen, file), report), [
+    { label: '关闭' }, { label: '导入', primary: true, onClick: async () => {
       const selected = file.files[0];
-      if (!selected || !/\.zip$/i.test(selected.name)) { toast('请选择代码 ZIP', true); return false; }
-      const r = await api('POST', `/api/admin/contests/${enc(c.id)}/archive-code`, undefined, { raw: selected });
-      put(report, h('b', null, `匹配成功 ${r.matched} 人，失败 ${r.failed} 个选手目录`),
-        h('p', null, `导入 ${r.imported} 份代码，相同 ${r.skipped}，失败 ${r.failedFiles}，忽略其他文件 ${r.ignored}。`),
+      if (!selected || !/\.zip$/i.test(selected.name)) { toast('请选择 ZIP 文件', true); return false; }
+      const r = await api('POST', `/api/admin/contests/${enc(c.id)}/code`, undefined, { raw: selected });
+      put(report, h('p', null, h('b', null, `匹配 ${r.matched} 人`), r.failed ? `，${r.failed} 个文件夹未匹配` : ''),
+        h('p', { class: 'muted small' }, `导入 ${r.imported} 份，已存在 ${r.skipped} 份，失败 ${r.failedFiles} 份` + (r.ignored ? `，忽略 ${r.ignored} 个其他文件` : '')),
         r.errors.length ? h('div', { class: 'err-list' }, r.errors.map(e => h('div', null, `${e.path}：${e.message}`))) : null);
-      file.value = ''; await reload(); return false;
+      file.value = ''; chosen.textContent = '未选择文件';
+      await reload();
+      return false;
     } }]);
 }
 
+// ============================================================ statistics of several contests
+
 async function renderStatistics(ids) {
-  const main = shell('contests'), bar = h('div', { class: 'right' }), info = h('p', { class: 'section-foot', role: 'status' }, '正在从 LemonServer 读取成绩…');
-  append(main, h('div', { class: 'page-head' }, h('h2', null, '多场成绩统计'), bar), info);
-  bar.appendChild(h('a', { class: 'btn', href: '#/admin' }, '返回比赛'));
-  let result;
-  try { result = await api('POST', '/api/admin/contest-statistics', { ids }); }
-  catch (error) { if (main.isConnected) throw error; return; }
+  const main = shell('contests');
+  const back = h('a', { class: 'btn', href: '#/admin' }, '返回比赛');
+  if (!ids.length) {
+    append(main, h('div', { class: 'page-head' }, h('h2', null, '成绩统计'), h('div', { class: 'right' }, back)),
+      h('div', { class: 'card empty' }, '在比赛列表中勾选比赛后点“统计成绩”'));
+    return;
+  }
+  const query = ids.map(id => 'contest=' + enc(id)).join('&');
+  let result = await api('GET', '/api/admin/statistics?' + query);
   if (!main.isConnected) return;
-  const table = h('div', { class: 'table-wrap score-report' }), note = h('div', { class: 'section-foot' });
-  let method = 'z', order = 'standard', direction = -1, columns, sorted;
-  const format = n => typeof n === 'number' ? Number(n.toFixed(3)) : n;
-  const draw = () => {
-    const summary = [['username','账号'], ['realName','姓名'], ['count','有分场次'], ['standard','标均'], ['average','总平均分'],
-      ['variance','方差'], ['deviation','标准差'], ['total','总分']];
+  let method = result.method, order = 'standard', direction = -1, columns = [], sorted = [];
+  const sub = h('span', { class: 'muted' }), notices = h('div'), table = h('div', { class: 'table-wrap score-report' }), note = h('div', { class: 'section-foot' });
+  const refresh = h('button', { 'data-refresh-results': '', onclick: async () => {
+    refresh.disabled = true;
+    try { await fetchResultsBatch(result.contests.filter(c => c.linked).map(c => c.id)); await reload(); } finally { refresh.disabled = false; }
+  } }, '更新成绩');
+  const reload = async () => { result = await api('GET', '/api/admin/statistics?' + query); draw(); };
+  const exportCsv = h('button', { 'data-export-statistics': '', onclick: async () => {
+    try {
+      const { tableText } = await import('./table-text.js');
+      const lines = [columns.map(c => c.group ? `${c.group} ${c.label}` : c.label), ...sorted.map(r => columns.map(c => round(c.value(r))))];
+      downloadBlob(new Blob([tableText(lines)], { type: 'text/csv;charset=utf-8' }), `成绩统计-${method === 'z' ? 'Z分数' : '最高分折百'}.csv`);
+    } catch (error) { fail(error); }
+  } }, '导出 CSV');
+  const mode = h('div');
+  append(main, h('div', { class: 'page-head' }, h('h2', null, '成绩统计'), sub, h('div', { class: 'right' }, refresh, exportCsv, back)),
+    h('div', { class: 'toolbar' }, h('span', { class: 'muted' }, '标准分'), mode), notices, table, note);
+  const round = n => typeof n === 'number' ? Number(n.toFixed(3)) : n;
+  function draw() {
+    const withResults = result.contests.filter(c => c.fetchedAt);
+    sub.textContent = `${result.contests.length} 场比赛 · ${result.rows.length} 名选手`;
+    const unlinked = result.contests.filter(c => !c.linked), missing = result.contests.filter(c => c.linked && !c.fetchedAt);
+    put(notices,
+      missing.length ? h('div', { class: 'notice' }, `${missing.length} 场尚未获取成绩：${missing.map(c => c.name).join('、')}`,
+        h('button', { class: 'small', onclick: async () => { await fetchResultsBatch(missing.map(c => c.id)); await reload(); } }, '获取')) : null,
+      unlinked.length ? h('div', { class: 'notice muted' }, `${unlinked.length} 场未关联 LemonServer，不计入：${unlinked.map(c => c.name).join('、')}`) : null);
+    put(mode, segmented([['z', 'Z 分数'], ['percent', '最高分折百']], method, v => { method = v; draw(); }));
+    const summary = [['username', '账号'], ['realName', '姓名'], ['count', '场次'], ['standard', '标均'], ['average', '平均分'],
+      ['deviation', '标准差'], ['variance', '方差'], ['total', '总分']];
     columns = summary.map(([key, label]) => ({ key, label, value: r => key === 'standard' ? (method === 'z' ? r.meanZ : r.meanPercent) : r[key] }));
     result.contests.forEach((c, i) => {
-      for (const [key, label] of [['score','分数'], [method,'标准分']])
-        columns.push({ key: `${i}:${label}`, label, group: c.name, value: r => r.scores[i]?.[key] ?? null });
+      if (!c.fetchedAt) return;
+      for (const [key, label] of [['score', '分数'], [method, '标准分']])
+        columns.push({ key: `${i}:${key}`, label, group: c.name, value: r => r.scores[i]?.[key] ?? null });
     });
+    if (!columns.some(c => c.key === order)) { order = 'standard'; direction = -1; }
     const col = columns.find(c => c.key === order);
     sorted = [...result.rows].sort((a, b) => {
       const x = col.value(a), y = col.value(b);
       if (x === null || y === null) return (x === null) - (y === null);
       return direction * (typeof x === 'number' ? x - y : x.localeCompare(y, 'zh-CN', { numeric: true })) || a.username.localeCompare(b.username, 'zh-CN', { numeric: true });
     });
-    info.textContent = `${ids.length} 场比赛，${sorted.length} 名选手有成绩。` + result.contests.map(c => `${c.name}：${c.count} 人${c.unmatched ? `（另有 ${c.unmatched} 条成绩未唯一匹配）` : ''}`).join('；');
-    note.textContent = (method === 'z' ? '标准分 =（个人分 − 该场均分）/ 该场标准差；同分场记 0。' : '标准分 = 100 × 个人分 / 该场最高分；全场零分记 0。') +
-      '标均为个人各场标准分的平均值。各项均只计有成绩的场次，零分计入，缺考或未评测显示 —。方差和标准差按个人各场原始分以总体计算。';
-    const header = c => h('th', { scope: 'col', 'aria-sort': c.key !== order ? 'none' : direction > 0 ? 'ascending' : 'descending' },
+    note.textContent = (method === 'z' ? 'Z 分数 =（得分 − 该场平均分）÷ 该场标准差' : '最高分折百 = 得分 ÷ 该场最高分 × 100') +
+      '；标均为各场标准分的平均。只计有成绩的场次，缺考不计。';
+    if (!withResults.length) { put(table, h('div', { class: 'empty' }, '所选比赛还没有成绩')); return; }
+    const header = c => h('th', { scope: 'col', class: c.group ? '' : 'sum', 'aria-sort': c.key !== order ? 'none' : direction > 0 ? 'ascending' : 'descending' },
       h('button', { class: 'table-sort', 'data-stat-sort': c.key, onclick: () => {
-        direction = order === c.key ? -direction : ['username','realName'].includes(c.key) ? 1 : -1; order = c.key; draw();
-      } }, c.label, c.key === order ? direction > 0 ? ' ↑' : ' ↓' : ''));
-    put(table, h('table', { class: 'list' }, h('thead', null,
-      h('tr', null, h('th', { colspan: summary.length, scope: 'colgroup' }, '选手汇总'), result.contests.map(c => h('th', { colspan: 2, scope: 'colgroup', title: c.title }, c.name))),
-      h('tr', null, columns.map(header))), h('tbody', null, sorted.map(r => h('tr', null, columns.map(c =>
-        h('td', { class: c.key === order ? 'ordered' : '' }, format(c.value(r)) ?? '—')))))));
-  };
-  const mode = h('select', { 'aria-label': '标准分算法', onchange: e => { method = e.target.value; draw(); } },
-    h('option', { value: 'z' }, 'Z 分数'), h('option', { value: 'percent' }, '最高分折百'));
-  bar.prepend(h('button', { 'data-export-statistics': true, onclick: async () => {
-    try {
-      const { tableText } = await import('./table-text.js');
-      const lines = [columns.map(c => c.group ? `${c.group} ${c.label}` : c.label), ...sorted.map(r => columns.map(c => format(c.value(r))))];
-      downloadBlob(new Blob([tableText(lines)], { type: 'text/csv;charset=utf-8' }), `比赛成绩-${method}.csv`);
-    } catch (error) { fail(error); }
-  } }, '导出 CSV'));
-  append(main, h('div', { class: 'toolbar' }, h('label', { class: 'flex' }, '标准分算法', mode)), table, note); draw();
+        direction = order === c.key ? -direction : ['username', 'realName'].includes(c.key) ? 1 : -1; order = c.key; draw();
+      } }, c.label, h('span', { class: 'sort-icon' + (c.key === order ? direction > 0 ? ' asc' : ' desc' : ''), 'aria-hidden': 'true' }, h('i', { class: 'up' }), h('i', { class: 'down' }))));
+    put(table, h('table', { class: 'list' },
+      h('thead', null,
+        h('tr', { class: 'groups' }, h('th', { colspan: summary.length, scope: 'colgroup', class: 'sum' }, '汇总'),
+          withResults.map(c => h('th', { colspan: 2, scope: 'colgroup', title: `${c.title} · ${c.count} 人 · 成绩更新于 ${fmtShort(c.fetchedAt)}` }, c.name))),
+        h('tr', null, columns.map(header))),
+      h('tbody', null, sorted.map(r => h('tr', null, columns.map((c, i) =>
+        h('td', { class: [i < 2 ? 'text' : '', c.key === order ? 'ordered' : '', i === summary.length - 1 ? 'edge' : ''].filter(Boolean).join(' ') },
+          round(c.value(r)) ?? '—')))))));
+  }
+  draw();
 }

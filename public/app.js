@@ -222,6 +222,15 @@ function pickFile(accept) {
   });
 }
 
+// Header checkbox of a list: selects every listed item, or clears the selection when there is one.
+function selectAllBox(selected, total, onSelectAll, onClear, label, attrs = {}) {
+  const box = h('input', { type: 'checkbox', 'aria-label': label, title: label, disabled: !total, ...attrs });
+  box.checked = total > 0 && selected >= total;
+  box.indeterminate = selected > 0 && selected < total;
+  box.addEventListener('click', event => { event.preventDefault(); if (selected) onClear(); else onSelectAll(); });
+  return box;
+}
+
 function switchEl(checked, onchange, disabled) {
   const input = h('input', { type: 'checkbox', checked, disabled, onchange: () => onchange(input.checked) });
   return h('label', { class: 'switch' }, input, h('span'));
@@ -275,7 +284,8 @@ const isAdmin = () => S.status?.user?.role === 'admin';
 function topbar(active) {
   const u = S.status.user;
   const nav = isAdmin() ? h('nav', { class: 'nav' },
-    [['contests', '比赛', '#/admin'], ['users', '用户', '#/admin/users'], ['settings', '设置', '#/admin/settings']]
+    [['contests', '比赛', '#/admin'], ['tags', '标签', '#/admin/tags'], ['presets', '预设', '#/admin/presets'],
+      ['users', '用户', '#/admin/users'], ['settings', '设置', '#/admin/settings']]
       .map(([k, label, href]) => h('a', { href, class: k === active ? 'active' : '' }, label))) : null;
   const userBtn = u ? h('div', { class: 'user-menu' },
     h('button', { class: 'user-btn', onclick: (e) => menuAt(e.currentTarget, [
@@ -323,6 +333,10 @@ function go(hash) {
   if (hash === '#/login') rememberLoginReturn(location.hash);
   if (location.hash === hash) route(); else location.hash = hash;
 }
+// "#/admin/statistics?contests=a,b": names are encoded one by one, so a comma inside one stays %2C
+const hashList = (query, key) => (query.split('&').find(item => item.startsWith(key + '='))?.slice(key.length + 1) ?? '')
+  .split(',').filter(Boolean).map(decodeURIComponent);
+const listHash = (base, key, values) => `${base}?${key}=${values.map(enc).join(',')}`;
 function rememberLoginReturn(hash) {
   if (typeof hash === 'string' && hash.startsWith('#/') && !hash.startsWith('#/login') && hash.length <= 2048) sessionStorage.setItem('codehub.loginReturn', hash);
 }
@@ -340,7 +354,8 @@ async function logout() {
 }
 
 async function route() {
-  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
+  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
   const u = S.status.user;
   document.title = S.status.siteTitle;
   if (!u) return parts[0] === 'login' ? renderLogin() : go('#/login');
@@ -351,7 +366,9 @@ async function route() {
       const [, a, b, c] = parts;
       if (!a) return await renderAdminContests();
       if (a === 'page') return await renderAdminContests(Math.max(1, Number.parseInt(b, 10) || 1));
-      if (a === 'statistics') return await renderStatistics(parts.slice(2));
+      if (a === 'statistics') return await renderStatistics(hashList(query, 'contests'));
+      if (a === 'tags') return await renderTags();
+      if (a === 'presets') return await renderPresets();
       if (a === 'new') return await renderContestForm(null);
       if (a === 'c' && c === 'edit') return await renderContestForm(b);
       if (a === 'c') return await renderBoard(b);
@@ -656,38 +673,29 @@ function contestPresetControls(presets, snapshot, apply) {
       const preset = await api('GET', `${base}/${enc(id)}`);
       if (!select.isConnected || select.value !== id) return;
       const notes = apply(preset.config);
-      notice.textContent = [`已载入“${preset.name}”，保存比赛后生效。`, ...notes].join(' ');
+      notice.textContent = [`已载入“${preset.name}”，保存后生效。`, ...notes].join(' ');
     } catch (error) { fail(error); } finally { loading = false; buttons(); }
   } }, '载入');
   const save = h('button', { type: 'button', 'data-save-preset': '', onclick: () => {
-    const name = h('input', { type: 'text', class: 'full', maxlength: 64, 'aria-label': '预设名称', placeholder: '例如：提高组晚场' });
-    const dialog = modal('将当前配置存为预设', h('form', { class: 'stack', onsubmit: event => {
+    const name = h('input', { type: 'text', class: 'full', maxlength: 64, 'aria-label': '预设名称', placeholder: '如：上午模拟赛' });
+    const dialog = modal('存为预设', h('form', { class: 'stack', onsubmit: event => {
       event.preventDefault(); dialog.el.querySelector('.modal-foot .primary').click();
-    } }, h('label', null, '预设名称', name)), [
-      { label: '取消' }, { label: '保存预设', primary: true, onClick: async () => {
+    } }, name, h('p', { class: 'muted small' }, '保存时间、公开设置、分组、标签和存储设置，不含题目、题包和 LemonServer。')), [
+      { label: '取消' }, { label: '保存', primary: true, onClick: async () => {
         if (!name.value.trim()) { toast('请填写预设名称', true); name.focus(); return false; }
         const item = await api('POST', base, { name: name.value.trim(), config: snapshot() });
-        presets.push(item); refresh(item.id); notice.textContent = `已保存预设“${item.name}”。`;
+        presets.push(item); refresh(item.id); notice.textContent = `已存为预设“${item.name}”。`;
       } },
     ]);
   } }, '存为预设…');
-  const remove = h('button', { type: 'button', class: 'small plain danger', 'data-delete-preset': '', onclick: async () => {
-    const item = presets.find(p => p.id === select.value);
-    if (!item || !await confirmBox('删除预设', `删除“${item.name}”？已创建的比赛不受影响。`, '删除', true)) return;
-    try {
-      await api('DELETE', `${base}/${enc(item.id)}`);
-      presets = presets.filter(p => p.id !== item.id); refresh(''); notice.textContent = '预设已删除。';
-    } catch (error) { fail(error); }
-  } }, '删除预设');
-  function buttons() { load.disabled = loading || !select.value; remove.disabled = loading || !select.value; }
+  function buttons() { load.disabled = loading || !select.value; }
   function refresh(selected) {
     presets.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
     put(select, h('option', { value: '' }, presets.length ? '选择预设' : '暂无预设'), presets.map(p => h('option', { value: p.id }, p.name)));
     select.value = selected; select.disabled = !presets.length; buttons();
   }
   refresh('');
-  return h('div', { class: 'preset-controls' }, h('div', { class: 'group' }, row('预设配置', select, load, save, remove)),
-    h('div', { class: 'section-foot' }, '复用开赛时刻、时长、提前进入、严格模式、题目、分组和存储设置。比赛名、标题、日期、题包和 LemonServer 设置沿用当前比赛。'), notice);
+  return h('div', { class: 'preset-controls' }, h('div', { class: 'group' }, row('预设', select, load, save)), notice);
 }
 
 async function renderContestForm(id) {
@@ -702,7 +710,6 @@ async function renderContestForm(id) {
   ]);
   if (location.hash !== editorHash || S.signIn !== adminSession || !isAdmin()) return;
   let contest = loadedContest, saving = false;
-  let appliedProblemPreset = false;
   const lemonOn = !!(settings.lemon.url && settings.lemon.apiKeySet);
   const t0 = new Date();
   t0.setMinutes(0, 0, 0);
@@ -729,18 +736,15 @@ async function renderContestForm(id) {
   main.classList.add('narrow');
 
   const input = (key, attrs = {}) => h('input', { type: 'text', class: 'full', value: f[key] ?? '', oninput: (e) => { f[key] = e.target.value; }, ...attrs });
-  const archivedDraft = () => Number.isFinite(f.startTime) && f.startTime < f.endTime && f.endTime <= now();
-  const archiveNote = h('div', { class: 'section-foot' });
+  // after the end, the link only reads results; the judging settings no longer apply
+  const draftOver = () => Number.isFinite(f.endTime) && f.endTime <= now();
   let updateLemonMode = () => {};
-  const showArchive = () => {
-    archiveNote.textContent = archivedDraft() ? '存档模式：可校正过去的起止时间和公开参数，关联 LemonServer 仅读取成绩。' : '开始和结束时间都在过去时，比赛自动存档。';
-    updateLemonMode();
-  };
-  const timeInput = (key) => h('input', { type: 'datetime-local', max: contest?.archived ? toLocalInput(now()) : null, value: toLocalInput(f[key]),
-    onchange: (e) => { f[key] = fromLocalInput(e.target.value); showArchive(); } });
+  const timeInput = (key) => h('input', { type: 'datetime-local', value: toLocalInput(f[key]),
+    onchange: (e) => { f[key] = fromLocalInput(e.target.value); updateLemonMode(); } });
   const minuteInput = (key, label) => h('input', { type: 'number', name: key, 'aria-label': label, min: 0, max: 10080, step: 1,
     value: f[key], oninput: (e) => { f[key] = e.target.value === '' ? '' : Number(e.target.value); } });
   const startInput = timeInput('startTime'), endInput = timeInput('endTime'), earlyInput = minuteInput('earlyMinutes', '提前进入时间');
+  const zipInput = minuteInput('downZipReleaseMinutes', 'down.zip 公开时间'), passwordInput = minuteInput('passwordReleaseMinutes', '密码公布时间');
   const strictSwitch = switchEl(f.strict !== false, value => { f.strict = value; });
   const folderSwitch = switchEl(f.subFolder, value => { f.subFolder = value; });
   main.appendChild(contestPresetControls(presets, snapshotPreset, applyPreset));
@@ -753,15 +757,14 @@ async function renderContestForm(id) {
       row('开始时间', startInput),
       row('结束时间', endInput),
       row('严格模式', strictSwitch),
-      row('提前进入', earlyInput, h('span', { class: 'muted' }, '分钟（开赛前）'))), archiveNote);
-  showArchive();
-  f.tags ??= [];
+      row('提前进入', earlyInput, h('span', { class: 'muted' }, '分钟（开赛前）'))));
+  f.tags = (f.tags || []).filter(id => tags.some(t => t.id === id));
   const tagBox = h('div', { class: 'flex' });
   const drawTags = () => put(tagBox, tags.map(t => h('button', { type: 'button', class: 'chip' + (f.tags.includes(t.id) ? ' on' : ''),
     'aria-pressed': String(f.tags.includes(t.id)), onclick: () => { f.tags = f.tags.includes(t.id) ? f.tags.filter(id => id !== t.id) : [...f.tags, t.id]; drawTags(); } }, t.name)),
-    h('button', { class: 'small plain', onclick: () => manageContestTags(tags, drawTags) }, '管理标签…'));
+    h('button', { type: 'button', class: 'chip add', 'data-new-tag': '', onclick: () => newTagDialog(tag => { tags.push(tag); f.tags.push(tag.id); drawTags(); }) }, '＋ 新标签'));
   drawTags();
-  append(main, h('div', { class: 'section-title' }, '比赛标签'), h('div', { class: 'card' }, tagBox));
+  append(main, h('div', { class: 'section-title' }, '标签'), h('div', { class: 'card' }, tagBox));
 
   // --- problems
   const plist = h('div', { class: 'problem-rows' });
@@ -919,10 +922,10 @@ async function renderContestForm(id) {
   append(main, h('div', { class: 'section-title' }, '试题包'),
     h('div', { class: 'group' },
       h('div', { class: 'row' }, h('div', { class: 'label' }, 'down.zip'), dzState),
-      row('down.zip 公开', minuteInput('downZipReleaseMinutes', 'down.zip 公开时间'), h('span', { class: 'muted' }, '分钟（开赛前）')),
+      row('down.zip 公开', zipInput, h('span', { class: 'muted' }, '分钟（开赛前）')),
       row('解压密码', input('downZipPassword', { name: 'downZipPassword', placeholder: '未设置密码' })),
-      row('密码公布', minuteInput('passwordReleaseMinutes', '密码公布时间'), h('span', { class: 'muted' }, '分钟（开赛前）'))),
-    h('div', { class: 'section-foot' }, '0 表示开赛时；须满足 提前进入 ≥ down.zip 公开 ≥ 密码公布。题目名与密码同时公布'));
+      row('密码公布', passwordInput, h('span', { class: 'muted' }, '分钟（开赛前）'))),
+    h('div', { class: 'section-foot' }, '0 为开赛时，不得早于提前进入；题目名随密码公布'));
 
   // --- storage
   const presetFolders = { '{name}': '姓名', '{username}': '用户名' };
@@ -952,12 +955,12 @@ async function renderContestForm(id) {
       let r;
       try { r = await api('POST', '/api/admin/folder-format/preview', { format: f.folderFormat, groups: f.groups, contest: contest?.id ?? null }, { noRedirect: true }); } catch { return; }
       if (serial !== previewSerial || !folderExamples.isConnected) return;
-      const renamed = contest?.lemon?.contest && f.folderFormat.trim() !== contest.folderFormat;
+      const renamed = contest?.syncing && f.folderFormat.trim() !== contest.folderFormat;
       put(folderExamples,
         r.examples.length ? h('span', { class: 'mono' }, r.examples.join('、') + '…') : null,
         r.capacity ? h('span', { class: 'muted' }, `最多 ${r.capacity} 个编号，可参赛 ${r.eligible} 人`) : null,
         r.error ? h('span', { class: 'danger-text' }, r.error) : null,
-       renamed && !archivedDraft() && !r.error ? h('span', { class: 'warn-text' }, '保存后 LemonServer 上已同步的文件夹会改用新名称，需要重新评测') : null);
+        renamed && !r.error ? h('span', { class: 'warn-text' }, 'LemonServer 上的文件夹会改名并重新评测') : null);
     }, delay);
   };
   append(main, h('div', { class: 'section-title' }, '存储'),
@@ -966,54 +969,42 @@ async function renderContestForm(id) {
       row('文件夹名', folderMode),
       customRow,
       row('示例', folderExamples)),
-    h('div', { class: 'section-foot' }, '本地代码按用户名保存在 ', h('code', null, settings.effectiveStorageRoot), '，切换子文件夹时自动迁移。',
-      '文件夹名用于导出代码和同步到 LemonServer，自定义可用 ', h('code', null, '{name}'), '、', h('code', null, '{username}'), '、',
-      h('code', null, '{id:3}'), '（三位编号，按参赛顺序分配并保存）。'));
+    h('div', { class: 'section-foot' }, '文件夹名用于下载代码和 LemonServer，可组合 ', h('code', null, '{name}'), '、', h('code', null, '{username}'), '、',
+      h('code', null, '{id:3}'), '（三位编号）；本地仍按用户名保存。'));
   previewFolders(0);
 
   function snapshotPreset() {
     if (!startInput.value || !endInput.value) throw Error('请先填写开始和结束时间');
     return { startClock: startInput.value.slice(11, 16), durationMinutes: Math.round((fromLocalInput(endInput.value) - fromLocalInput(startInput.value)) / 60000),
-      earlyMinutes: f.earlyMinutes, strict: f.strict !== false, problems: f.problems.filter(p => p.name || p.title).map(({ name, title }) => ({ name, title })),
-      groups: [...f.groups], subFolder: f.subFolder, folderFormat: f.folderFormat };
+      earlyMinutes: f.earlyMinutes, downZipReleaseMinutes: f.downZipReleaseMinutes, passwordReleaseMinutes: f.passwordReleaseMinutes,
+      strict: f.strict !== false, groups: [...f.groups], tags: [...f.tags], subFolder: f.subFolder, folderFormat: f.folderFormat };
   }
 
+  // Presets keep the date of this contest. Older presets may lack the release times or tags: those keep their values.
   function applyPreset(cfg) {
     if (saving) throw Error('比赛正在保存，请稍后载入预设');
     if (cfg.groups.some(id => !groups.some(g => g.id === id))) throw Error('参赛分组已变化，请刷新页面后重试');
     const notes = [];
-    if (contest && now() >= contest.startTime) notes.push('比赛已开赛，保留原时间设置。');
+    if (contest && now() >= contest.startTime) notes.push('比赛已开始，起止时间不变。');
     else {
       if (!startInput.value) throw Error('请先选择本场比赛的开始日期');
       const start = fromLocalInput(startInput.value.split('T')[0] + 'T' + cfg.startClock);
       const end = start + cfg.durationMinutes * 60000;
       if (!Number.isFinite(new Date(end).getTime())) throw Error('载入后结束时间无效，请检查开始日期');
-      f.startTime = start; f.endTime = end; f.earlyMinutes = cfg.earlyMinutes;
-      startInput.value = toLocalInput(start); endInput.value = toLocalInput(end); earlyInput.value = f.earlyMinutes;
-      showArchive();
-      if (start < Math.floor(now() / 60000) * 60000) notes.push('该日期的开赛时刻已过，请调整日期。');
-      if (f.earlyMinutes < f.downZipReleaseMinutes) notes.push('请在保存前调整提前进入或题包公开时间，使公开时间不早于允许进入的时间。');
+      f.startTime = start; f.endTime = end;
+      startInput.value = toLocalInput(start); endInput.value = toLocalInput(end);
+      if (start < Math.floor(now() / 60000) * 60000) notes.push('这一天的开赛时刻已过，请调整日期。');
     }
-    if (cfg.problems.length) {
-      appliedProblemPreset = true;
-      // Rename hints from the source contest would misattribute submissions. Match only target names.
-      const originals = contest?.problems || [], key = p => p.name.toLowerCase();
-      f.problems = cfg.problems.map(p => ({ name: p.name, title: p.title === p.name ? '' : p.title,
-        previousName: originals.find(old => key(old) === key(p))?.name ?? null }));
-      if (contest?.hasSubmissions) {
-        const names = new Set(f.problems.map(key));
-        const keep = originals.filter(p => !names.has(key(p)));
-        f.problems.push(...keep.map(p => ({ name: p.name, title: p.title === p.name ? '' : p.title, previousName: p.name })));
-        if (keep.length) notes.push('本场已有提交，已保留预设以外的原题目。');
-      }
-      renderProblems();
-    }
+    for (const [key, el] of [['earlyMinutes', earlyInput], ['downZipReleaseMinutes', zipInput], ['passwordReleaseMinutes', passwordInput]])
+      if (cfg[key] !== undefined) { f[key] = cfg[key]; el.value = cfg[key]; }
+    if (f.earlyMinutes < f.downZipReleaseMinutes || f.downZipReleaseMinutes < f.passwordReleaseMinutes) notes.push('请调整题包和密码的公开时间。');
     f.strict = cfg.strict; strictSwitch.querySelector('input').checked = f.strict;
     f.groups = [...cfg.groups]; renderGroups();
+    if (cfg.tags) { f.tags = cfg.tags.filter(id => tags.some(t => t.id === id)); drawTags(); }
     f.subFolder = cfg.subFolder; folderSwitch.querySelector('input').checked = f.subFolder;
     f.folderFormat = cfg.folderFormat; customFolder = presetFolders[f.folderFormat] ? '' : f.folderFormat;
     folderInput.value = customFolder; customRow.classList.toggle('hidden', !!presetFolders[f.folderFormat]);
-    renderFolderMode(); previewFolders(0);
+    renderFolderMode(); previewFolders(0); updateLemonMode();
     return notes;
   }
 
@@ -1022,13 +1013,13 @@ async function renderContestForm(id) {
     const select = h('select', { onchange: () => { f.lemon.contest = select.value; } }, h('option', { value: '' }, '不关联'));
     let remotes = [];
     const showRemotes = () => {
-      const choices = remotes.filter(r => !r.archived || archivedDraft() || r.name === f.lemon.contest);
+      const choices = remotes.filter(r => !r.archived || draftOver() || r.name === f.lemon.contest);
       if (f.lemon.contest && !choices.some(r => r.name === f.lemon.contest)) choices.push({ name: f.lemon.contest });
       put(select, h('option', { value: '' }, '不关联'), choices.map(r => h('option', { value: r.name, selected: r.name === f.lemon.contest }, r.name + (r.archived ? '（已存档）' : ''))));
     };
     const loadLemon = async (selectName) => {
       try {
-        remotes = await api('GET', '/api/admin/lemon/contests?archives=1');
+        remotes = await api('GET', '/api/admin/lemon/contests?archived=1');
         if (selectName) f.lemon.contest = selectName;
         showRemotes();
       } catch (e) {
@@ -1058,9 +1049,9 @@ async function renderContestForm(id) {
     const judgeRow = row('评测', seg, minutesWrap);
     const judgeNote = h('div', { class: 'section-foot' });
     updateLemonMode = () => {
-      const archived = archivedDraft();
-      createBtn.classList.toggle('hidden', archived); judgeRow.classList.toggle('hidden', archived);
-      judgeNote.textContent = archived ? '存档只关联已有比赛；不会上传、认领选手或重评。' : '只评测未评测的代码，赛后再评测一次';
+      const over = draftOver();
+      createBtn.classList.toggle('hidden', over); judgeRow.classList.toggle('hidden', over);
+      judgeNote.textContent = over ? '比赛已结束：只从 LemonServer 获取成绩，不上传、不评测' : '只评测未评测的代码，赛后再评测一次';
       showRemotes();
     };
     updateLemonMode();
@@ -1079,7 +1070,7 @@ async function renderContestForm(id) {
 
   const importFromLemon = async () => {
     let list;
-    try { list = await api('GET', '/api/admin/lemon/contests' + (archivedDraft() ? '?archives=1' : '')); } catch (e) { return fail(e); }
+    try { list = await api('GET', '/api/admin/lemon/contests' + (draftOver() ? '?archived=1' : '')); } catch (e) { return fail(e); }
     if (!list.length) return toast('LemonServer 上没有比赛', true);
     const sel = h('select', { class: 'full' }, list.map((x) => h('option', { value: x.name, selected: x.name === f.lemon.contest },
       `${x.name}（${x.tasks ?? '?'} 题）`)));
@@ -1110,10 +1101,11 @@ async function renderContestForm(id) {
       return toast('进入和公开时间须填写 0–10080 的整数分钟数', true);
     if (f.earlyMinutes < f.downZipReleaseMinutes || f.downZipReleaseMinutes < f.passwordReleaseMinutes)
       return toast('须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（开赛前分钟数）', true);
+    if (contest?.over && f.endTime > now() && !(await confirmBox('重新开放比赛', '结束时间晚于现在，保存后选手可以继续进入和提交。', '保存')))
+      return;
     const body = {
       name: (f.name || '').trim(), title: f.title, startTime: f.startTime, endTime: f.endTime,
       earlyMinutes: f.earlyMinutes, problems: f.problems.filter((p) => p.name || p.title), groups: f.groups, tags: f.tags,
-      ...(contest && appliedProblemPreset ? { preserveSubmittedProblems: true } : {}),
       downZipReleaseMinutes: f.downZipReleaseMinutes, passwordReleaseMinutes: f.passwordReleaseMinutes,
       subFolder: f.subFolder, folderFormat: f.folderFormat, strict: f.strict !== false, downZipPassword: f.downZipPassword, lemon: { contest: f.lemon.contest || '', interval: f.lemon.interval },
     };
@@ -1164,7 +1156,7 @@ async function renderBoard(id) {
   const render = () => {
     const c = b.contest;
     const L = b.lemon;
-    const scored = L.linked && L.reachable;
+    const scored = b.scored;
     const groupRows = groupFilter ? b.rows.filter(row => row.groups?.includes(Number(groupFilter))) : b.rows;
     const visibleRows = showAbsent ? groupRows : groupRows.filter((r) => r.joinedAt);
     for (const uid of [...picked]) if (!visibleRows.some((r) => r.id === uid && r.canExtend)) picked.delete(uid);
@@ -1173,21 +1165,29 @@ async function renderBoard(id) {
     const finished = visibleRows.filter((r) => r.finishedAt).length;
     const folderErrors = b.rows.filter((r) => r.folderError).length;
     let submitted = 0, judged = 0;
-    for (const r of visibleRows) for (const cell of Object.values(r.cells)) { submitted++; if (cell.judged) judged++; }
+    const hasCode = cell => cell.size !== undefined; // stored results can exist without code here
+    for (const r of visibleRows) for (const cell of Object.values(r.cells)) { if (hasCode(cell)) submitted++; if (cell.judged) judged++; }
 
-    const lemonCard = L.linked ? h('div', { class: 'card', style: { marginBottom: '16px' } },
+    const R = L.results;
+    const lemonCard = L.linked ? h('div', { class: 'card lemon-card' },
       h('div', { class: 'status-line' },
         h('b', null, 'LemonServer'),
         h('span', { class: 'mono' }, L.contest),
-        L.reachable ? h('span', { class: 'ok-text' }, '已连接') : h('span', { class: 'danger-text' }, L.error || '无法连接'),
-        L.judging ? h('span', { class: 'badge blue' }, '正在评测') : L.queuedJobs ? h('span', { class: 'badge orange' }, '排队中') : null,
-        h('span', { class: 'muted' }, c.archived ? '存档关联 · 只读' : '评测：' + (c.lemon.interval === null ? '赛后统一' : c.lemon.interval === 0 ? '每次提交' : `每 ${c.lemon.interval} 分钟`)),
-        L.pendingUploads ? h('span', { class: 'warn-text' }, `待上传 ${L.pendingUploads}`) : null,
-        L.finalDone ? h('span', { class: 'ok-text' }, '赛后评测已完成') : null,
-        L.task ? h('span', { class: 'muted' }, `最近任务：${TASK_KIND[L.task.kind] || L.task.kind}${L.task.mode === 'all' ? '（全部）' : ''} · ${TASK_STATE[L.task.state] || L.task.state}${L.task.progress && L.task.state === 'judging' ? ' ' + L.task.progress : ''}${L.task.state === 'queued' ? ` 第 ${L.task.position} 位` : ''}${L.task.message ? ' · ' + L.task.message : ''} · ${fmtTime(L.task.startedAt, false).slice(6)}`) : null,
+        L.syncing ? [
+          L.reachable ? h('span', { class: 'ok-text' }, '已连接') : h('span', { class: 'danger-text' }, L.error || '无法连接'),
+          L.judging ? h('span', { class: 'badge blue' }, '正在评测') : L.queuedJobs ? h('span', { class: 'badge orange' }, '排队中') : null,
+          h('span', { class: 'muted' }, '评测：' + (c.lemon.interval === null ? '赛后统一' : c.lemon.interval === 0 ? '每次提交' : `每 ${c.lemon.interval} 分钟`)),
+          L.pendingUploads ? h('span', { class: 'warn-text' }, `待上传 ${L.pendingUploads}`) : null,
+          L.task ? h('span', { class: 'muted' }, `最近任务：${TASK_KIND[L.task.kind] || L.task.kind}${L.task.mode === 'all' ? '（全部）' : ''} · ${TASK_STATE[L.task.state] || L.task.state}${L.task.progress && L.task.state === 'judging' ? ' ' + L.task.progress : ''}${L.task.state === 'queued' ? ` 第 ${L.task.position} 位` : ''}${L.task.message ? ' · ' + L.task.message : ''} · ${fmtTime(L.task.startedAt, false).slice(6)}`) : null,
+        ] : [
+          R ? h('span', { class: 'muted', 'data-results': '', title: R.unmatchedNames?.length ? '未匹配：' + R.unmatchedNames.join('、') : null },
+            `成绩更新于 ${fmtShort(R.fetchedAt)} · ${R.matched} 人` + (R.unmatched ? ` · ${R.unmatched} 人未匹配` : '')) : h('span', { class: 'muted' }, '尚未获取成绩'),
+          !L.resultsOnly && L.finalDone ? h('span', { class: 'ok-text' }, '赛后评测已完成') : null,
+        ],
         h('div', { class: 'grow' }),
-        c.archived ? null : h('button', { class: 'small', disabled: L.busy, onclick: () => act('judge') }, '立即评测'),
-        c.archived ? null : h('button', { class: 'small', onclick: () => act('resync') }, '重新同步'),
+        L.syncing ? h('button', { class: 'small', disabled: L.busy, onclick: () => act('judge') }, '立即评测') : null,
+        L.syncing ? h('button', { class: 'small', onclick: () => act('resync') }, '重新同步') : null,
+        L.syncing ? null : h('button', { class: 'small', 'data-fetch-results': '', onclick: fetchResults }, '获取成绩'),
         h('a', { class: 'btn small primary', href: L.link, target: '_blank' }, '评测结果 ↗')),
       [L.uploadError && `上传失败：${L.uploadError}`,
         b.missingTasks.length && `LemonServer 中缺少试题：${b.missingTasks.join('、')}`,
@@ -1212,12 +1212,10 @@ async function renderBoard(id) {
       const cls = s.compileState ? 'bad' : full && s.score >= full ? 'full' : s.score > 0 ? 'part' : 'zero';
       return h('span', { class: 'cell-score ' + cls }, s.compileState ? `0 ${COMPILE[s.compileState] || ''}` : s.score);
     };
-    const allPicked = extendable.length > 0 && extendable.every((r) => picked.has(r.id));
     const table = h('table', { class: 'list' },
       h('thead', null, h('tr', null,
-        h('th', { class: 'pick' }, h('input', { type: 'checkbox', 'data-pick-all': true, 'aria-label': '选择全部可延时的选手', title: '选择全部可延时的选手',
-          checked: allPicked, disabled: !extendable.length,
-          onchange: (e) => { extendable.forEach((r) => (e.target.checked ? picked.add(r.id) : picked.delete(r.id))); render(); } })),
+        h('th', { class: 'pick' }, selectAllBox(extendable.filter(r => picked.has(r.id)).length, extendable.length,
+          () => { extendable.forEach(r => picked.add(r.id)); render(); }, () => { picked.clear(); render(); }, '选择全部可延时的选手', { 'data-pick-all': '' })),
         sortHeader('账号', 'username'), sortHeader('姓名', 'realName'),
         c.problems.map((p) => sortHeader(p.title !== p.name ? `${p.title} (${p.name})` : p.name, 'problem:' + p.name, { class: 'cell' })),
         scored ? sortHeader('总分', 'total', { class: 'cell' }) : null,
@@ -1238,13 +1236,14 @@ async function renderBoard(id) {
           if (s.synced === false) state = h('span', { class: 'cell-state muted' }, '待上传');
           else if (s.judged === true) state = result(s, p) || h('span', { class: 'cell-state ok-text' }, '已评测');
           else if (s.judged === false) state = h('span', { class: 'cell-state warn-text' }, '未评测');
+          if (!hasCode(s)) return h('td', { ...attrs, class: 'cell', title: 'CodeHub 中没有这份代码' }, h('span', { class: 'cell-size muted' }, '无代码'), state);
           return h('td', {
             ...attrs, class: 'cell has clickable', onclick: () => adminSource(c, r, p),
             title: `${fmtTime(s.time)} · 第 ${s.count} 次提交`,
           }, h('span', { class: 'cell-size' }, fmtSize(s.size)), state);
         }),
         scored ? h('td', { class: 'cell' }, r.total === null ? h('span', { class: 'muted' }, '—') : h('b', null, r.total)) : null,
-        h('td', { class: 'cell muted' }, `${Object.keys(r.cells).length} / ${c.problems.length}`),
+        h('td', { class: 'cell muted' }, `${Object.values(r.cells).filter(hasCode).length} / ${c.problems.length}`),
         h('td', { class: 'cell' }, r.finishedAt ? [h('span', { title: fmtTime(r.finishedAt) }, fmtTime(r.finishedAt, false).slice(6)),
           h('a', { class: 'undo-link', title: '允许该选手继续提交', onclick: () => undoFinish(r) }, '撤销')] : h('span', { class: 'muted' }, '—')),
         h('td', { class: 'cell' }, h('button', { class: 'small', 'data-extend': r.id, disabled: r.canExtend === false, onclick: () => extendUsers([r]) }, r.extraMinutes ? `+${r.extraMinutes} 分钟` : '延时'),
@@ -1255,10 +1254,10 @@ async function renderBoard(id) {
     put(body,
       h('div', { class: 'page-head' },
         h('h2', null, c.title),
-        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, c.archived ? '存档' : PHASE[c.phase]),
+        h('span', { class: 'badge ' + PHASE_BADGE[c.phase] }, PHASE[c.phase]),
         h('span', { class: 'muted' }, fmtRange(c.startTime, c.endTime)),
         h('div', { class: 'right' },
-          c.archived ? h('button', { 'data-archive-import': true, onclick: () => archiveImportDialog(c, reload) }, '导入代码 ZIP…') : null,
+          c.over ? h('button', { 'data-import-code': true, onclick: () => importCodeDialog(c, reload) }, '导入代码…') : null,
           b.rows.some((r) => r.folder) ? h('a', { class: 'btn', href: `/api/admin/contests/${enc(c.id)}/folders.csv`, title: '文件夹名、编号与账号的对应关系' }, '下载对照表') : null,
           submitted ? h('a', { class: 'btn', href: `/api/admin/contests/${enc(c.id)}/archive.zip` }, '下载全部代码') : null,
           h('button', { onclick: () => go(`#/admin/c/${enc(c.id)}/edit`) }, '编辑'))),
@@ -1317,7 +1316,7 @@ async function renderBoard(id) {
         ? `当前延时 ${one.extraMinutes || 0} 分钟，结束于 ${fmtTime(one.endTime)}。`
         : `当前延时：${current.length === 1 ? current[0] + ' 分钟' : current.sort((x, y) => x - y).join('、') + ' 分钟不等'}。`),
       preview,
-      h('div', { class: 'muted small' }, '直接设为该值（不是在原有基础上增加），可以减少；减少后的结束时间须晚于当前时间。')), [
+      h('div', { class: 'muted small' }, '设为总延时（不是在原有基础上增加），可以减少，但结束时间须晚于现在。')), [
       { label: '取消' }, { label: '保存延时', primary: true, onClick: async () => {
         const value = Number(minutes.value);
         if (minutes.value === '' || !Number.isInteger(value) || value < 0 || value > 10080) { toast('请输入 0–10080 的整数分钟', true); return false; }
@@ -1337,6 +1336,16 @@ async function renderBoard(id) {
       toast(what === 'judge' ? '已开始' : '已同步');
       setTimeout(reload, 800);
     } catch (e) { fail(e); }
+  };
+
+  const fetchResults = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const r = await api('POST', `/api/admin/contests/${id}/results`);
+      toast(`已获取 ${r.matched} 人的成绩` + (r.unmatched ? `，${r.unmatched} 人未匹配` : ''));
+      await reload();
+    } catch (e) { fail(e); } finally { button.disabled = false; }
   };
 
   render();
@@ -1367,7 +1376,7 @@ async function renderUsers() {
   };
 
   const filterSel = h('select', { onchange: () => { groupFilter = filterSel.value; render(); } });
-  const search = h('input', { type: 'search', placeholder: '搜索用户名或姓名', oninput: () => { query = search.value.trim().toLowerCase(); render(); } });
+  const search = h('input', { type: 'search', class: 'search', 'aria-label': '搜索用户', placeholder: '搜索用户名或姓名', oninput: () => { query = search.value.trim().toLowerCase(); render(); } });
   const head = h('div', { class: 'page-head' }, h('h2', null, '用户'),
     h('div', { class: 'right' },
       h('button', { onclick: () => groupsDialog() }, '分组'),
@@ -1411,13 +1420,13 @@ async function renderUsers() {
       foot.textContent = '';
       return;
     }
-    const all = list.length > 0 && list.every((u) => sel.has(u.id));
     put(tableBox, h('div', { class: 'table-wrap' }, h('table', { class: 'list' },
       h('thead', null, h('tr', null,
-        h('th', { style: { width: '36px' } }, h('input', { type: 'checkbox', checked: all, onchange: (e) => { list.forEach((u) => (e.target.checked ? sel.add(u.id) : sel.delete(u.id))); render(); } })),
+        h('th', { class: 'pick' }, selectAllBox(list.filter(u => sel.has(u.id)).length, list.length,
+          () => { list.forEach(u => sel.add(u.id)); render(); }, () => { list.forEach(u => sel.delete(u.id)); render(); }, '选择全部列出的用户')),
         h('th', null, '用户名'), h('th', null, '姓名'), h('th', null, '分组'), h('th', { style: { width: '80px' } }))),
       h('tbody', null, list.map((u) => h('tr', null,
-        h('td', null, h('input', { type: 'checkbox', checked: sel.has(u.id), onchange: (e) => { e.target.checked ? sel.add(u.id) : sel.delete(u.id); render(); } })),
+        h('td', { class: 'pick' }, h('input', { type: 'checkbox', 'aria-label': '选择 ' + u.username, checked: sel.has(u.id), onchange: (e) => { e.target.checked ? sel.add(u.id) : sel.delete(u.id); render(); } })),
         h('td', { class: 'mono' }, u.username),
         h('td', null, u.realName),
         h('td', null, h('div', { class: 'flex' }, u.groups.map((g) => h('span', { class: 'chip' }, gname(g))))),
@@ -1599,11 +1608,20 @@ async function renderSettings(section) {
     };
 
     const m = s.manual;
+    let tagMatch = s.contestTagMatch, method = s.statisticsMethod;
     put(box, 
       h('div', { class: 'section-title' }, '常规'),
       h('div', { class: 'group' }, row('站点名称', title), row('代码长度上限', maxCode, h('span', { class: 'muted' }, 'KiB'))),
       h('div', { class: 'flex', style: { justifyContent: 'flex-end', marginTop: '8px' } },
         h('button', { class: 'small primary', onclick: () => saveSection({ siteTitle: title.value, maxCodeKiB: Number(maxCode.value) }) }, '保存')),
+
+      h('div', { class: 'section-title', id: 'contests' }, '比赛列表与统计'),
+      h('div', { class: 'group' },
+        row('多个标签', h('div', { 'data-setting': 'contestTagMatch' }, segmented([['all', '同时满足'], ['any', '满足任一']], tagMatch, v => { tagMatch = v; }))),
+        row('标准分', h('div', { 'data-setting': 'statisticsMethod' }, segmented([['z', 'Z 分数'], ['percent', '最高分折百']], method, v => { method = v; })))),
+      h('div', { class: 'flex', style: { marginTop: '8px' } },
+        h('span', { class: 'section-foot grow', style: { margin: '0 4px' } }, '筛选多个标签时的规则；成绩统计默认显示的标准分'),
+        h('button', { class: 'small primary', onclick: () => saveSection({ contestTagMatch: tagMatch, statisticsMethod: method }) }, '保存')),
 
       h('div', { class: 'section-title' }, '存储位置'),
       h('div', { class: 'group' }, row('文件夹', root)),
@@ -1620,7 +1638,7 @@ async function renderSettings(section) {
 
       h('div', { class: 'section-title' }, 'LemonServer'),
       h('div', { class: 'group' }, row('API 地址', lurl), row('网页地址', lpub), row('API Key', lkey)),
-      h('div', { class: 'section-foot' }, 'API Key 在 LemonServer“设置 → 令牌与 API Key”中创建；网页地址仅用于结果链接'),
+      h('div', { class: 'section-foot' }, 'API Key 在 LemonServer“设置 → 令牌与 API Key”中创建；网页地址只用于结果链接'),
       h('div', { class: 'flex', style: { marginTop: '8px' } }, lstate, h('div', { class: 'grow' }),
         h('button', { class: 'small', onclick: testLemon }, '测试连接'),
         h('button', { class: 'small primary', onclick: saveLemon }, '保存')),

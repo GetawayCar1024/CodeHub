@@ -1,7 +1,8 @@
 import fs from 'node:fs';
-import { isArchive, lastEnd } from './contest-time.js';
+import { lastEnd } from './contest-time.js';
 import { contestFolders } from './folder-names.js';
 import { joinedAt } from './participation.js';
+import { fetchResults } from './contest-results.js';
 
 export class LemonError extends Error {
   constructor(status, message, body) {
@@ -35,12 +36,13 @@ export class LemonClient {
   resultsLink(name) { return this.webUrl() + '/#/contest/' + encodeURIComponent(name) + '/results'; }
 
   // `cfg` ({url, apiKey}) overrides the saved settings, e.g. to test values before saving them.
-  async call(method, p, { json, raw, query, timeout = 20000, cfg = this.cfg } = {}) {
+  // `scoped: false` leaves out this server's instance, so that LemonServer returns every contestant.
+  async call(method, p, { json, raw, query, timeout = 20000, cfg = this.cfg, scoped = true } = {}) {
     if (!cfg.url || !cfg.apiKey) throw new LemonError(400, cfg.url ? '请填写 API Key' : '请填写 LemonServer 地址');
     let url = normalizeUrl(cfg.url) + p;
     if (query) url += '?' + new URLSearchParams(query).toString();
     // LemonServer 0.1.13+ only shows this server the contestants it uploaded (see LemonLink.claimAll)
-    const headers = { Authorization: 'Bearer ' + cfg.apiKey, 'X-CodeHub-Instance': this.ctx.data.instanceId };
+    const headers = { Authorization: 'Bearer ' + cfg.apiKey, ...(scoped ? { 'X-CodeHub-Instance': this.ctx.data.instanceId } : {}) };
     let body;
     if (json !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -77,7 +79,7 @@ export class LemonLink {
   start() {
     // Contests linked by an older CodeHub: claim their contestants on LemonServer once.
     for (const c of this.ctx.data.contests)
-      if (this.canSync(c) && !isArchive(c) && this.state(c).claimedBy !== this.ctx.data.instanceId) this.claimAll(c);
+      if (this.syncing(c) && this.state(c).claimedBy !== this.ctx.data.instanceId) this.claimAll(c);
     this.timer = setInterval(() => this.tick().catch((e) => this.ctx.log('lemon tick:', e.message)), 5000);
     this.timer.unref?.();
   }
@@ -120,13 +122,13 @@ export class LemonLink {
 
   linked(c) { return this.client.configured() && !!c.lemon?.contest; }
 
-  // A previously live contest can finish its scheduled final run after the last extension.
-  // Linking or restoring an archive never starts that lifecycle, including after a restart.
-  canSync(c) {
-    if (!this.linked(c) || c.lemon.readOnly) return false;
-    if (!isArchive(c)) return true;
-    const end = lastEnd(c, this.ctx.data.users), state = this.ctx.data.lemonState[c.id];
-    return end > Date.now() || !!(state && !state.finalDone && state.linkedAt < end);
+  // Uploads and judging belong to the contest itself: until the last contestant's deadline, then one
+  // final run. A link made after that only reads results, so results judged there never change.
+  syncing(c) {
+    if (!this.linked(c)) return false;
+    const st = this.ctx.data.lemonState[c.id], end = lastEnd(c, this.ctx.data.users);
+    if (st?.resultsOnly) return false;
+    return Date.now() < end || !!(st && !st.finalDone && st.linkedAt < end);
   }
 
   cpath(c) { return this.client.contestPath(c.lemon.contest); }
@@ -158,9 +160,9 @@ export class LemonLink {
   }
 
   // The folder name format changed: renamed contestants are uploaded again (the next upload removes their
-  // old folders first) and, after the contest, judged again. Until then the board shows them as not uploaded.
+  // old folders first) and judged in the final run. Until then the board shows them as not uploaded.
   foldersChanged(c) {
-    if (!this.canSync(c) || isArchive(c)) return;
+    if (!this.syncing(c)) return;
     const { names } = contestFolders(this.ctx.data, c);
     const st = this.state(c), pending = this.pendingOf(c), subs = this.ctx.data.submissions[c.id] || {};
     const version = Date.now() + Math.random();
@@ -178,14 +180,14 @@ export class LemonLink {
   // ---- submissions ----
 
   onJoin(c, user) {
-    if (!this.canSync(c)) return;
+    if (!this.syncing(c)) return;
     this.pendingOf(c)[user.id + '|'] = Date.now() + Math.random();
     this.ctx.store.save();
     this.flushUploads(c);
   }
 
   onSubmit(c, user, problem) {
-    if (!this.canSync(c)) return;
+    if (!this.syncing(c)) return;
     this.pendingOf(c)[user.id + '|' + problem] = Date.now() + Math.random();
     this.ctx.store.save();
     this.flushUploads(c).then(() => {
@@ -197,7 +199,7 @@ export class LemonLink {
   }
 
   markAllPending(c) {
-    if (!this.canSync(c)) return;
+    if (!this.syncing(c)) return;
     const subs = this.ctx.data.submissions[c.id] || {};
     const pending = this.pendingOf(c);
     for (const user of this.ctx.data.users)
@@ -216,7 +218,7 @@ export class LemonLink {
   }
 
   async doFlush(c) {
-    if (!this.canSync(c)) return false;
+    if (!this.syncing(c)) return false;
     const rt = this.rt(c);
     const pending = this.pendingOf(c);
     const subs = this.ctx.data.submissions[c.id] || {};
@@ -285,22 +287,23 @@ export class LemonLink {
 
   // ---- contest settings ----
 
-  // Called when the link changes (or the problems / sub-folder setting change).
+  // Called when the link (or the LemonServer address) changes. Linked after the last deadline, the
+  // contest only reads results: nothing is claimed, uploaded or judged there.
   relink(c) {
-    const rt = this.rt(c);
+    const rt = this.rt(c), st = this.state(c);
     rt.remote = null;
-    if (c.lemon?.readOnly || (isArchive(c) && lastEnd(c, this.ctx.data.users) <= Date.now())) {
-      if (c.lemon?.contest) c.lemon.readOnly = true;
-      rt.needTasks = false; rt.pending = false;
-      return;
-    }
-    const st = this.state(c);
-    st.finalDone = false;
     st.linkedAt = Date.now();
     st.slotBase = null;
-    st.claimedBy = this.ctx.data.instanceId;
     st.conflicts = [];
     st.remoteFolders = {}; // nothing of this contest exists in the newly linked one yet
+    st.resultsOnly = st.linkedAt >= lastEnd(c, this.ctx.data.users);
+    st.finalDone = st.resultsOnly;
+    if (st.resultsOnly) {
+      rt.needTasks = false; rt.pending = false;
+      delete this.ctx.data.lemonPending[c.id];
+      return;
+    }
+    st.claimedBy = this.ctx.data.instanceId;
     rt.needTasks = true;
     this.markAllPending(c);
   }
@@ -311,7 +314,7 @@ export class LemonLink {
   }
 
   async ensureTasks(c) {
-    if (!this.canSync(c)) return;
+    if (!this.syncing(c)) return;
     const rt = this.rt(c);
     rt.tasksUpdating = (rt.tasksUpdating || 0) + 1;
     try {
@@ -338,16 +341,6 @@ export class LemonLink {
     const name = c.lemon.contest;
     try {
       const remote = await this.client.call('GET', this.cpath(c));
-      // Old manually judged rounds may have no CodeHub-owned rows. Published results can
-      // supplement those rows, while private contests stay scoped to this instance.
-      if (isArchive(c) && !this.canSync(c) && remote.public === true) {
-        let published;
-        try { published = await this.client.call('GET', '/api/public/contests/' + encodeURIComponent(name)); }
-        catch (error) { if (error.status !== 404) throw error; }
-        const people = new Map((published?.contestants || []).map(p => [p.name, p]));
-        for (const p of remote.contestants || []) people.set(p.name, p);
-        remote.contestants = [...people.values()];
-      }
       if (c.lemon.contest !== name) return null;
       this.cache(c, remote);
     } catch (e) {
@@ -378,7 +371,7 @@ export class LemonLink {
   // mode "unjudged": the cells LemonServer reports as not judged (new or re-submitted code);
   // mode "all": every submission.
   async runTask(c, kind, mode = 'unjudged') {
-    if (!this.canSync(c)) return 'skipped';
+    if (!this.syncing(c)) return 'skipped';
     const rt = this.rt(c);
     if (rt.busy) return 'busy';
     rt.busy = true;
@@ -452,7 +445,7 @@ export class LemonLink {
     if (!this.client.configured()) return;
     const now = Date.now();
     for (const c of this.ctx.data.contests) {
-      if (!this.canSync(c)) continue;
+      if (!this.syncing(c)) continue;
       const st = this.state(c);
       const rt = this.rt(c);
       if (this.hasPending(c) && !rt.busy && now - (rt.uploadErrorAt || 0) > 10000) this.flushUploads(c);
@@ -485,38 +478,36 @@ export class LemonLink {
         // Preserve the judging policy; the contest ends with its last extended participant.
         rt.finalTriedAt = now;
         this.runTask(c, 'final').then(result => {
-          if (result === 'done') {
-            st.finalDone = true;
-            this.ctx.store.save();
-          }
-        });
+          if (result !== 'done') return;
+          st.finalDone = true;
+          this.ctx.store.save();
+          // keep a copy of the final results; "获取成绩" refreshes it later
+          return fetchResults(this.ctx, c);
+        }).catch(e => this.ctx.log('results of', c.name, e.message));
       }
     }
   }
 
   // ---- for the admin pages ----
 
+  // Live state while the contest syncs; afterwards the board shows the results stored by fetchResults().
   async status(c) {
     if (!this.linked(c)) return { linked: false, configured: this.client.configured() };
-    const rt = this.rt(c);
-    const st = this.state(c);
+    const rt = this.rt(c), st = this.ctx.data.lemonState[c.id] || {};
+    const base = { linked: true, configured: true, contest: c.lemon.contest, link: this.client.resultsLink(c.lemon.contest),
+      resultsOnly: !!st.resultsOnly, finalDone: !!st.finalDone, history: rt.history.slice(0, 5), task: rt.task, busy: rt.busy };
+    if (!this.syncing(c)) return { ...base, syncing: false };
     const remote = await this.remote(c);
     return {
-      linked: true,
-      configured: true,
-      contest: c.lemon.contest,
-      link: this.client.resultsLink(c.lemon.contest),
+      ...base,
+      syncing: true,
       reachable: !!remote,
       error: remote ? null : rt.remoteError,
       judging: remote ? !!remote.judging : null,
       queuedJobs: remote ? remote.queuedJobs || 0 : 0,
-      busy: rt.busy,
-      task: rt.task,
-      history: rt.history.slice(0, 5),
-      pendingUploads: this.canSync(c) ? Object.keys(this.pendingOf(c)).length : 0,
-      uploadError: this.canSync(c) ? rt.uploadError || null : null,
+      pendingUploads: Object.keys(this.pendingOf(c)).length,
+      uploadError: rt.uploadError || null,
       conflicts: this.conflictsOf(c),
-      finalDone: !!st.finalDone,
     };
   }
 }

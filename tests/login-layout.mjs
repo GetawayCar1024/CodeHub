@@ -57,7 +57,8 @@ try {
   };
   const wait = async expression => {
     for (let i = 0; i < 240; i++) { if (await evaluate(expression)) return; await delay(50); }
-    throw new Error('Browser condition timed out: ' + expression);
+    const page = await evaluate(`location.hash + '\\n' + (document.querySelector('main')?.innerText || document.body.innerText).slice(0, 1500)`).catch(() => '');
+    throw new Error('Browser condition timed out: ' + expression + '\n--- page ---\n' + page);
   };
   const copyFromViewer = async mode => {
     await wait('!!document.querySelector(".overlay .editor pre")');
@@ -212,7 +213,7 @@ try {
     tasks: contest.problems.map(problem => ({ sourceFileName: problem.name, totalScore: 100 })),
     contestants: [user, ...extraUsers].map(item => ({ name: folders.get(String(item.id)), tasks: (item.username === 'alice' ? [90, 10] : item.username === 'bob' ? [50, 90] : [null, null]).map(score => ({ score, judged: score !== null, compileState: 0 })) })),
   };
-  app.ctx.lemon.status = async value => value.id === contestId ? { linked: true, configured: true, reachable: true, contest: 'fixture', history: [], link: '#' } : originalStatus(value);
+  app.ctx.lemon.status = async value => value.id === contestId ? { linked: true, syncing: true, configured: true, reachable: true, contest: 'fixture', history: [], link: '#' } : originalStatus(value);
   await evaluate('route()');
   await wait('!!document.querySelector("[data-sort=total]")');
   const order = () => evaluate(`[...document.querySelectorAll('tbody tr[data-user]')].map(row=>row.dataset.user)`);
@@ -525,6 +526,8 @@ try {
     const el=document.querySelector(${JSON.stringify(selector)});
     el.value=${JSON.stringify(value)}; el.dispatchEvent(new Event(${JSON.stringify(event)},{bubbles:true}));
   })()`);
+  const clickText = (selector, text) => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(el=>el.textContent.trim()===${JSON.stringify(text)}).click()`);
+  const chipOn = text => evaluate(`[...document.querySelectorAll('button.chip')].find(el=>el.textContent===${JSON.stringify(text)})?.classList.contains('on')`);
   const editorName = 'input[placeholder^="作为文件夹名"]';
   const presetSelect = 'select[aria-label="比赛配置预设"]';
   const remoteNames = ['source-round', 'target-round'];
@@ -533,20 +536,22 @@ try {
     if (method === 'GET' && endpoint === '/api/contests') return { contests: remoteNames.map(name => ({ name })) };
     return { tasks: [], contestants: [] };
   };
+  const presetTag = await adminApi('POST', '/api/admin/contest-tags', { name: '夜场' });
   const late = new Date(); late.setDate(late.getDate() + 3); late.setHours(23, 30, 0, 0);
   const source = await adminApi('POST', '/api/admin/contests', { name: 'ui-preset-source', startTime: +late, endTime: +late + 100 * 60000,
-    earlyMinutes: 10, strict: false, subFolder: true, folderFormat: 'S{id:3}', groups: [cohort.id], problems: [{ name: 'old' }, { name: 'new-alpha' }],
+    earlyMinutes: 10, strict: false, subFolder: true, folderFormat: 'S{id:3}', groups: [cohort.id], tags: [presetTag.id], problems: [{ name: 'old' }, { name: 'new-alpha' }],
     downZipReleaseMinutes: 8, passwordReleaseMinutes: 4, downZipPassword: 'source-material', lemon: { contest: 'source-round', interval: 10 } });
   await evaluate(`location.hash='#/admin/c/${source.id}/edit'`);
   await wait(`document.querySelector('${editorName}')?.value==='ui-preset-source'`);
-  await setField('.prow input', 'draft-task'); // an unsaved rename: only the new name should enter the preset
+  await setField('input[name=earlyMinutes]', '12'); // unsaved: the preset takes the form as shown
   await evaluate(`document.querySelector('[data-save-preset]').click()`);
   await setField('.overlay input[aria-label="预设名称"]', '跨日晚场');
   await evaluate(`document.querySelector('.overlay .modal-foot .primary').click()`);
-  await wait(`!document.querySelector('.overlay') && document.querySelector('.preset-controls [role=status]')?.textContent.includes('已保存预设')`);
+  await wait(`!document.querySelector('.overlay') && document.querySelector('.preset-controls [role=status]')?.textContent.includes('已存为预设')`);
   const [preset] = await adminApi('GET', '/api/admin/contest-presets');
-  assert.equal(preset.name, '跨日晚场');
-  assert.equal(app.ctx.contest(source.id).problems[0].name, 'old', 'saving the draft as a preset must not save its contest');
+  assert.deepEqual(preset.config, { startClock: '23:30', durationMinutes: 100, earlyMinutes: 12, downZipReleaseMinutes: 8, passwordReleaseMinutes: 4,
+    strict: false, groups: [cohort.id], tags: [presetTag.id], subFolder: true, folderFormat: 'S{id:3}' });
+  assert.equal(app.ctx.contest(source.id).earlyMinutes, 10, 'saving the draft as a preset must not save its contest');
   const loadPreset = async () => {
     await setField(presetSelect, preset.id, 'change');
     await evaluate(`document.querySelector('[data-load-preset]').click()`);
@@ -559,6 +564,7 @@ try {
   const targetDate = await evaluate(`toLocalInput(${+targetDay}).split('T')[0]`);
   await setField(editorName, 'ui-preset-target');
   await setField('input[placeholder="留空则同比赛名"]', '目标比赛');
+  await setField('.prow input', 'own-task');
   await setField('input[type=datetime-local]', targetDate + 'T08:00', 'change');
   await setField('input[name=downZipPassword]', 'target-material');
   await setField('input[name=downZipReleaseMinutes]', '2'); await setField('input[name=passwordReleaseMinutes]', '1');
@@ -569,86 +575,126 @@ try {
   await loadPreset();
   assert.equal(app.ctx.contest('ui-preset-target'), undefined, 'loading only changes the unsaved form');
   assert.equal(await evaluate(`document.querySelector('input[type=datetime-local]').value`), targetDate + 'T23:30');
-  assert.equal(await evaluate('document.querySelector("input[name=earlyMinutes]").value'), '10');
+  assert.deepEqual(await evaluate(`['earlyMinutes','downZipReleaseMinutes','passwordReleaseMinutes'].map(n=>document.querySelector('input[name='+n+']').value)`), ['12', '8', '4']);
   assert.equal(await evaluate(`${strictInput}.checked`), false);
   assert.equal(await evaluate('document.querySelector("input[name=folderFormat]").value'), 'S{id:3}');
-  assert.equal(await evaluate(`document.querySelector('.chip.on')?.textContent`), cohort.name);
+  assert.deepEqual([await chipOn(cohort.name), await chipOn('夜场')], [true, true]);
   assert.equal(await evaluate(`remoteSelect.value`), 'target-round');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.prow input.mono')].map(i=>i.value)`), ['own-task'], 'presets never replace the problems');
   await evaluate(`document.querySelector('.page-head button.primary').click()`);
   await wait(`location.hash==='#/admin/c/ui-preset-target' && !document.querySelector('[data-load-preset]')`);
   const target = app.ctx.contest('ui-preset-target');
   assert.deepEqual([target.startTime, target.endTime], [+targetDay, +targetDay + 100 * 60000]);
-  assert.deepEqual(target.problems.map(p => p.name), ['draft-task', 'new-alpha']);
-  assert.deepEqual([target.strict, target.groups, target.subFolder, target.folderFormat], [false, [cohort.id], true, 'S{id:3}']);
-  assert.deepEqual([target.title, target.downZip.name, target.downZipPassword, target.downZipReleaseMinutes, target.passwordReleaseMinutes,
-    target.lemon.contest, target.lemon.interval], ['目标比赛', 'target.zip', 'target-material', 2, 1, 'target-round', null]);
+  assert.deepEqual(target.problems.map(p => p.name), ['own-task']);
+  assert.deepEqual([target.strict, target.groups, target.tags, target.subFolder, target.folderFormat], [false, [cohort.id], [presetTag.id], true, 'S{id:3}']);
+  assert.deepEqual([target.title, target.downZip.name, target.downZipPassword, target.earlyMinutes, target.downZipReleaseMinutes, target.passwordReleaseMinutes,
+    target.lemon.contest, target.lemon.interval], ['目标比赛', 'target.zip', 'target-material', 12, 8, 4, 'target-round', null]);
   assert.equal(await fs.readFile(app.ctx.downZipFile(target), 'utf8'), 'PK-preset-target');
 
-  const originalTimes = [contest.startTime, contest.endTime, contest.earlyMinutes];
+  const originalTimes = [contest.startTime, contest.endTime];
   const originalProblems = structuredClone(contest.problems), originalSubs = structuredClone(app.ctx.data.submissions[contest.id]);
   await evaluate(`location.hash='#/admin/c/${contestId}/edit'`);
   await wait(`document.querySelector('${editorName}')?.value===${JSON.stringify(contestId)}`);
   await loadPreset();
+  assert.ok(await evaluate(`document.querySelector('.preset-controls [role=status]').textContent.includes('起止时间不变')`));
   assert.deepEqual(contest.problems, originalProblems, 'loading does not autosave an existing contest either');
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.prow')].map(row=>row.querySelector('input').value)`), ['draft-task', 'new-alpha', 'new-beta']);
   await evaluate(`document.querySelector('.page-head button.primary').click()`);
   await wait(`location.hash==='#/admin/c/${contestId}' && !document.querySelector('[data-load-preset]')`);
-  assert.deepEqual([contest.startTime, contest.endTime, contest.earlyMinutes], originalTimes);
+  assert.deepEqual([contest.startTime, contest.endTime, contest.problems, contest.earlyMinutes], [...originalTimes, originalProblems, 12]);
   assert.deepEqual(app.ctx.data.submissions[contest.id], originalSubs);
   assert.equal(await fs.readFile(app.ctx.submissionFile(contest, 'alice', 'new-alpha'), 'utf8'), alphaCode);
   assert.equal(await fs.readFile(app.ctx.downZipFile(contest), 'utf8'), 'PK-paste');
-  console.log('PASS named contest presets use unsaved form values, keep per-contest materials and links, and protect past submissions');
+  await evaluate(`location.hash='#/admin/presets'`);
+  await wait(`!!document.querySelector('[data-preset="${preset.id}"]')`);
+  assert.match(await evaluate(`document.querySelector('[data-preset="${preset.id}"]').textContent`), /23:30 开始 · 1 小时 40 分钟 · 提前 12 分钟进入 · 题包提前 8 分钟 · 密码提前 4 分钟/);
+  await evaluate(`[...document.querySelectorAll('[data-preset="${preset.id}"] button')].find(b=>b.textContent==='改名').click()`);
+  await setField('input[aria-label=预设名称]', '晚场模板'); await clickText(`[data-preset="${preset.id}"] button`, '保存');
+  await wait(`document.querySelector('[data-preset="${preset.id}"] .name')?.textContent==='晚场模板'`);
+  assert.equal(app.ctx.data.contestPresets[0].name, '晚场模板');
+  await clickText(`[data-preset="${preset.id}"] button`, '删除'); await clickText('.overlay .modal-foot button', '删除');
+  await wait(`!document.querySelector('[data-preset]')`);
+  assert.deepEqual(app.ctx.data.contestPresets, []);
+  console.log('PASS presets keep times, release times, groups and tags from the unsaved form, never problems or materials, and can be renamed and deleted');
 
+  // Contests that are over: the link only reads results; code ZIPs, stored results, tags, search and statistics.
   app.ctx.lemon.client.call = async (method, endpoint) => {
-    assert.equal(method, 'GET', 'archiving, importing and reading statistics are read-only on the judge');
-    const names = ['archived-A','archived-B'];
+    assert.equal(method, 'GET', 'linking a past contest, importing and reading results never change LemonServer');
+    const names = ['history-A', 'history-B'];
     if (endpoint === '/api/contests') return { contests: names.map(name => ({ name, archived: true })) };
-    const score = endpoint.endsWith('archived-A') ? 40 : 80;
+    const score = endpoint.endsWith('history-A') ? 40 : 80;
     return { name: endpoint.split('/').at(-1), archived: true, tasks: [{ sourceFileName: 'sum', totalScore: 100 }],
-      contestants: [{ name:'alice', totalScore:score, tasks:[{ judged:true, score }] }, { name:'export-a', totalScore:0, tasks:[{ judged:true, score:0 }] }] };
+      contestants: [{ name: 'alice', totalScore: score, tasks: [{ judged: true, score }] }, { name: 'export-a', totalScore: 0, tasks: [{ judged: true, score: 0 }] }] };
   };
-  const clickText = (selector, text) => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(el=>el.textContent===${JSON.stringify(text)}).click()`);
+  await evaluate(`location.hash='#/admin/tags'`); await wait('!!document.querySelector("[data-tags-page]")');
+  await setField('input[aria-label=新标签名]', '练习'); await clickText('form.add-row button', '添加');
+  const tag = await (async () => { for (let i = 0; i < 100; i++) { const found = app.ctx.data.contestTags.find(t => t.name === '练习'); if (found) return found; await delay(25); } })();
+  await wait(`!!document.querySelector('[data-tag="${tag.id}"]')`);
+  await clickText(`[data-tag="${tag.id}"] button`, '改名'); await setField('input[aria-label=标签名称]', '夜练');
+  await clickText(`[data-tag="${tag.id}"] button`, '保存');
+  await wait(`document.querySelector('[data-tag="${tag.id}"] .tag-name')?.textContent==='夜练'`);
   await evaluate(`location.hash='#/admin/new'`); await wait(`!!document.querySelector('${editorName}')`);
-  await clickText('button', '管理标签…');
-  await setField('input[aria-label=新标签名]', '练习'); await clickText('.overlay button', '添加标签');
-  await wait(`!![...document.querySelectorAll('.overlay button')].find(b=>b.textContent==='改名')`);
-  await clickText('.overlay button','改名'); await setField('input[aria-label=标签名称]', '夜练');
-  await clickText('.overlay:last-child .modal-foot button', '保存'); await wait(`!document.querySelector('input[aria-label=标签名称]')`);
-  await clickText('.overlay button','完成'); await clickText('button.chip','夜练');
-  const tag = app.ctx.data.contestTags.find(t => t.name === '夜练');
-  await setField(editorName, 'ui-archive-a'); await setField('input[placeholder="留空则同比赛名"]', '校队 A');
+  await clickText('button.chip', '夜练');
+  await setField(editorName, 'ui-past-a'); await setField('input[placeholder="留空则同比赛名"]', '校队 A');
   await setField('.prow input', 'sum');
   await setField('input[type=datetime-local]', '2020-03-03T08:00', 'change');
   await evaluate(`const editTimes=document.querySelectorAll('input[type=datetime-local]');editTimes[1].value='2020-03-03T12:00';editTimes[1].dispatchEvent(new Event('change'));`);
-  await wait(`!!document.querySelector('option[value="archived-A"]')`);
-  await evaluate(`const choice=document.querySelector('option[value="archived-A"]').parentElement;choice.value='archived-A';choice.dispatchEvent(new Event('change'));document.querySelector('.page-head .primary').click()`);
-  await wait(`!!document.querySelector('[data-archive-import]')`);
-  const archive = app.ctx.contest('ui-archive-a');
-  assert.equal(archive.lemon.readOnly, true); assert.deepEqual(archive.tags,[tag.id]);
+  await wait(`!!document.querySelector('option[value="history-A"]')`);
+  assert.ok(await evaluate(`[...document.querySelectorAll('.row')].find(r=>r.querySelector('.label')?.textContent==='评测').classList.contains('hidden')`), 'judging settings do not apply after the end');
+  await evaluate(`const choice=document.querySelector('option[value="history-A"]').parentElement;choice.value='history-A';choice.dispatchEvent(new Event('change'));document.querySelector('.page-head .primary').click()`);
+  await wait(`!!document.querySelector('[data-import-code]')`);
+  const past = app.ctx.contest('ui-past-a');
+  assert.deepEqual([app.ctx.data.lemonState[past.id].resultsOnly, past.tags], [true, [tag.id]]);
   assert.equal(await evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='立即评测')`), false);
-  const uploaded = createZip([{ name:'alice/sum.cpp', data:Buffer.from('// actual archive') },{ name:'missing/sum.cpp', data:Buffer.from('// unmatched') }]);
-  await evaluate(`document.querySelector('[data-archive-import]').click();const uploads=new DataTransfer();uploads.items.add(new File([Uint8Array.from(atob('${uploaded.toString('base64')}'),ch=>ch.charCodeAt(0))],'sources.zip'));document.querySelector('.overlay input[type=file]').files=uploads.files;`);
-  await clickText('.overlay .modal-foot button','导入');
-  await wait(`document.querySelector('.overlay [role=status]')?.textContent.includes('匹配成功 1 人，失败 1 个选手目录')`);
-  assert.equal(await fs.readFile(app.ctx.submissionFile(archive,'alice','sum'),'utf8'),'// actual archive');
-  await clickText('.overlay .modal-foot button','关闭');
-  await adminApi('POST','/api/admin/contests', { name:'ui-archive-b', title:'校队 B', startTime:archive.startTime, endTime:archive.endTime,
-    problems:archive.problems, tags:[tag.id], lemon:{ contest:'archived-B' } });
-  await evaluate(`location.hash='#/admin'`); await wait(`!!document.querySelector('select[aria-label=按标签筛选] option[value="${tag.id}"]')`);
-  await setField('input[aria-label=搜索比赛]','archive 校队'); await setField('select[aria-label=按标签筛选]',tag.id,'change');
-  await setField('select[aria-label="按 LemonServer 关联筛选"]','yes','change');
-  await wait(`document.querySelectorAll('.contest-list [data-contest]').length===2`);
-  await evaluate(`document.querySelector('.toolbar label.check input').click();document.querySelector('[data-statistics]').click()`);
+  assert.ok(await evaluate(`document.querySelector('.lemon-card').textContent.includes('尚未获取成绩')`));
+  const uploaded = createZip([{ name: 'alice/sum.cpp', data: Buffer.from('// recovered code') }, { name: 'missing/sum.cpp', data: Buffer.from('// unmatched') }]);
+  await evaluate(`document.querySelector('[data-import-code]').click();const uploads=new DataTransfer();uploads.items.add(new File([Uint8Array.from(atob('${uploaded.toString('base64')}'),ch=>ch.charCodeAt(0))],'sources.zip'));const input=document.querySelector('.overlay input[type=file]');input.files=uploads.files;input.dispatchEvent(new Event('change'));`);
+  await clickText('.overlay .modal-foot button', '导入');
+  await wait(`document.querySelector('.overlay [role=status]')?.textContent.includes('匹配 1 人，1 个文件夹未匹配')`);
+  assert.equal(await fs.readFile(app.ctx.submissionFile(past, 'alice', 'sum'), 'utf8'), '// recovered code');
+  await clickText('.overlay .modal-foot button', '关闭');
+  await evaluate(`document.querySelector('[data-fetch-results]').click()`);
+  await wait(`document.querySelector('[data-results]')?.textContent.includes('2 人')`);
+  assert.equal(await evaluate(`document.querySelector('[data-cell$="|sum"] .cell-score')?.textContent`), '40');
+  await adminApi('POST', '/api/admin/contests', { name: 'ui-past-b', title: '校队 B', startTime: past.startTime + 86400000, endTime: past.endTime + 86400000,
+    problems: past.problems, tags: [tag.id], lemon: { contest: 'history-B' } });
+  await evaluate(`location.hash='#/admin'`); await wait(`!!document.querySelector('[data-tag-filter="${tag.id}"]')`);
+  await setField('select[aria-label="按 LemonServer 关联筛选"]', 'yes', 'change');
+  // typing and filtering at once, then selecting: the search still waiting for its pause must not clear the selection
+  await evaluate(`(async()=>{const s=document.querySelector('input[aria-label=搜索比赛]');s.value='past 校队';s.dispatchEvent(new Event('input',{bubbles:true}));
+    document.querySelector('[data-tag-filter="${tag.id}"]').click();
+    for(let i=0;i<150&&document.querySelectorAll('.contest-list [data-contest]').length!==2;i++)await new Promise(r=>setTimeout(r,10));
+    document.querySelector('.contest-list [data-contest] input').click();})()`);
+  await delay(350);
+  // the header box selects every result; with some selected it clears them
+  await wait(`document.querySelector('.list-head input').indeterminate && document.querySelectorAll('.contest-list [data-contest]').length===2`);
+  await evaluate(`document.querySelector('.list-head input').click()`);
+  await wait(`!document.querySelector('.contest-list [data-contest] input:checked') && !document.querySelector('[data-statistics]')`);
+  await evaluate(`document.querySelector('.list-head input').click()`);
+  await wait(`document.querySelectorAll('.contest-list [data-contest] input:checked').length===2 && !!document.querySelector('[data-statistics]')`);
+  await evaluate(`document.querySelector('[data-fetch-selected]').click()`);
+  await wait(`document.querySelector('.overlay [role=status]')?.textContent.startsWith('已获取 2 场')`);
+  await clickText('.overlay .modal-foot button', '关闭');
+  await wait(`!document.querySelector('.overlay') && !!document.querySelector('[data-statistics]')`);
+  await evaluate(`document.querySelector('[data-statistics]').click()`);
   await wait(`document.querySelectorAll('.score-report tbody tr').length===2`);
-  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`),'alice');
+  assert.match(await evaluate('location.hash'), /^#\/admin\/statistics\?contests=ui-past-[ab],ui-past-[ab]$/);
+  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`), 'alice');
   await evaluate(`document.querySelector('[data-stat-sort=standard]').click()`);
-  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`),'export-a');
-  await setField('select[aria-label=标准分算法]','percent','change');
+  assert.equal(await evaluate(`document.querySelector('.score-report tbody td').textContent`), 'export-a');
+  await clickText('.segmented button', '最高分折百');
   await evaluate(`const makeUrl=URL.createObjectURL.bind(URL);URL.createObjectURL=blob=>{window.csvContents=blob.text();return makeUrl(blob)};document.querySelector('[data-export-statistics]').click()`);
   await wait(`!!window.csvContents`);
   const text = await evaluate('window.csvContents');
-  assert.match(text,/ui-archive-a 标准分/); assert.match(text.split('\r\n')[1],/^export-a,/);
-  console.log('PASS create and tag an archive, link an archived judge, import ZIP, combine search filters, sort and export the selected contests');
+  assert.match(text, /ui-past-a 标准分/); assert.match(text.split('\r\n')[1], /^export-a,/);
+  // bulk tags on the selection
+  await evaluate(`location.hash='#/admin'`);
+  await wait(`!!document.querySelector('[data-tag-selected]')`);
+  await evaluate(`document.querySelector('[data-tag-selected]').click()`);
+  await clickText('.overlay .segmented button', '移除'); await clickText('.overlay button.chip', '夜练');
+  await clickText('.overlay .modal-foot button', '确定');
+  await wait(`!document.querySelector('.overlay')`);
+  assert.deepEqual([app.ctx.contest('ui-past-a').tags, app.ctx.contest('ui-past-b').tags], [[], []]);
+  console.log('PASS past contests import code and fetch results read-only; tags page, multi-tag search, select-all, bulk tags and statistics');
 } finally {
   if (send) await Promise.race([send('Browser.close').catch(() => {}), delay(500)]);
   socket?.close(); browser.kill(); app.stop();

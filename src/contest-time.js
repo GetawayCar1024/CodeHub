@@ -5,7 +5,6 @@ export function extraMinutes(c, uid) {
   return Number.isInteger(value) && value >= 0 && value <= 10080 ? value : 0;
 }
 export const contestantEnd = (c, uid) => c.endTime + extraMinutes(c, uid) * MINUTE;
-export const isArchive = (c, now = Date.now()) => c.startTime < now && c.endTime <= now;
 
 export function allowedFor(c, user) {
   return !c.groups?.length || (user.groups || []).some(group => c.groups.includes(group));

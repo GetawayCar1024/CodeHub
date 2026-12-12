@@ -115,6 +115,7 @@ export function setupUserRoutes(router, ctx) {
     const contests = items.map((c) => ({ id: c.id, title: c.title, startTime: c.startTime, endTime: c.endTime, phase: contestPhase(c, now), problems: c.problems.length,
       tags: c.tags || [], linked: !!c.lemon?.contest, strict: c.strict !== false, joinedAt: joinedAt(data, c, user.id), historyBlocked: historyBlocked(data, ctx.contest(c.id), user, now) }));
     return { serverTime: now, ...pageInfo, contests, tags: data.contestTags.filter(t => open.some(c => c.tags?.includes(t.id))),
+      tagMatch: data.settings.contestTagMatch === 'any' ? 'any' : 'all',
       groups: data.groups.filter(g => user.groups?.includes(g.id)).map(({ id, name }) => ({ id, name })) };
   });
 

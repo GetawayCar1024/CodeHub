@@ -4,7 +4,7 @@ import { isValidName } from './util.js';
 
 const reserved = new Set([...Object.getOwnPropertyNames(Object.prototype), 'prototype'].map(name => name.toLowerCase()));
 export const contestNameValid = name => isValidName(name) && !reserved.has(name.toLowerCase());
-export const contestStateKeys = ['submissions', 'participants', 'finished', 'lemonState', 'lemonPending'];
+export const contestStateKeys = ['submissions', 'participants', 'finished', 'lemonState', 'lemonPending', 'contestResults'];
 
 // Names are the canonical keys on disk and in URLs. Numeric aliases only keep old bookmarks working.
 export function migrateContestNames(ctx) {

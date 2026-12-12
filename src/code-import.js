@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fail } from './http.js';
 import { zipEntries } from './zip.js';
-import { isArchive, lastEnd } from './contest-time.js';
+import { lastEnd } from './contest-time.js';
 import { accountKey, contestAccounts } from './contest-accounts.js';
 import { isValidName, isValidProblemName } from './util.js';
 
-export function importArchiveCode(ctx, c, zip) {
+// Code collected elsewhere (e.g. from LemonServer) for a contest that is over. Only stored here:
+// nothing is uploaded or judged, and different existing code is never replaced.
+export function importCode(ctx, c, zip) {
   const now = Date.now(), rt = ctx.lemon.rt(c);
-  if (!isArchive(c, now) || lastEnd(c, ctx.data.users) > now) fail(409, '所有选手的比赛结束后才能导入存档代码');
+  if (lastEnd(c, ctx.data.users) > now) fail(409, '所有选手结束比赛后才能导入代码');
   if (rt.busy || rt.uploads || rt.tasksUpdating) fail(409, '请等待当前同步或评测完成后再导入');
   const entries = zipEntries(zip).filter(e => !e.name.split('/').some(part => part.startsWith('.') || part === '__MACOSX'));
   const accounts = contestAccounts(ctx.data, c), folders = new Map(), problems = new Map(c.problems.map(p => [accountKey(p.name), p.name]));
@@ -55,7 +57,7 @@ export function importArchiveCode(ctx, c, zip) {
   const matched = new Set([...folders.values()].filter(Boolean));
   const failed = [...folders.values()].filter(u => !u).length;
   if (!matched.size) return { matched: 0, failed, imported: 0, skipped, failedFiles, ignored, errors };
-  const oldSubs = ctx.data.submissions[c.id], oldPeople = ctx.data.participants[c.id], oldLink = c.lemon;
+  const oldSubs = ctx.data.submissions[c.id], oldPeople = ctx.data.participants[c.id];
   const subs = { ...oldSubs }, people = { ...oldPeople };
   const madeDirs = [], madeFiles = [], root = ctx.storageRoot();
   const directory = dir => {
@@ -99,12 +101,10 @@ export function importArchiveCode(ctx, c, zip) {
       imported++;
     }
     ctx.data.submissions[c.id] = subs; ctx.data.participants[c.id] = people;
-    if (c.lemon?.contest) c.lemon = { ...c.lemon, readOnly: true };
     ctx.store.flush();
   } catch (error) {
     if (oldSubs === undefined) delete ctx.data.submissions[c.id]; else ctx.data.submissions[c.id] = oldSubs;
     if (oldPeople === undefined) delete ctx.data.participants[c.id]; else ctx.data.participants[c.id] = oldPeople;
-    c.lemon = oldLink;
     for (const file of madeFiles.reverse()) fs.unlinkSync(file);
     for (const dir of madeDirs.reverse()) fs.rmdirSync(dir);
     throw error;

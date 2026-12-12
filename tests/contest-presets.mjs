@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import { createApp } from '../src/app.js';
 
 const base = '/api/admin/contest-presets';
-const example = { startClock: '18:50', durationMinutes: 120, earlyMinutes: 10, strict: false,
-  problems: [{ name: 'b', title: '第二题' }, { name: 'a', title: 'a' }], groups: [], subFolder: true, folderFormat: 'S{id:3}' };
+const example = { startClock: '18:50', durationMinutes: 120, earlyMinutes: 10, downZipReleaseMinutes: 5, passwordReleaseMinutes: 2,
+  strict: false, groups: [], tags: [], subFolder: true, folderFormat: 'S{id:3}' };
 
 async function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codehub-presets-'));
@@ -32,45 +32,59 @@ async function fixture(t) {
   return { home, get app() { return app; }, call, login, async restart() { await stop(); await start(); } };
 }
 
-test('a reusable draft survives restart without copying contest identity, materials, credentials or private state', async t => {
+test('a preset keeps times, release times, groups, tags and storage, but never problems, materials, links or contestant state', async t => {
   const f = await fixture(t), { call } = f;
   assert.deepEqual(await call('GET', base), []);
   const group = await call('POST', '/api/admin/groups', { name: '提高组' });
-  const config = { ...example, groups: [group.id] };
+  const tag = await call('POST', '/api/admin/contest-tags', { name: '晚练' });
+  const config = { ...example, groups: [group.id], tags: [tag.id] };
   const item = await call('POST', base, { name: '  提高组晚场  ', config: { ...config, name: 'original-contest', title: 'unique title', startTime: 1, endTime: 2,
-    downZip: { name: 'source.zip' }, downZipReleaseMinutes: 9, passwordReleaseMinutes: 8, downZipPassword: 'source-only-secret',
-    lemon: { contest: 'source-remote', apiKey: 'source-only-key' }, folderNumbers: { 2: 7 }, participants: { 2: 1 },
-    problems: [{ ...example.problems[0], previousName: 'old-code', submission: 7 }, { name: 'a', title: '' }] } });
-  assert.equal(item.name, '提高组晚场');
-  assert.equal(f.app.ctx.data.contests.length, 0);
+    downZip: { name: 'source.zip' }, downZipPassword: 'source-only-secret', lemon: { contest: 'source-remote', apiKey: 'source-only-key' },
+    folderNumbers: { 2: 7 }, participants: { 2: 1 }, problems: [{ name: 'old-code', title: '原题' }] } });
+  assert.deepEqual(item, { id: item.id, name: '提高组晚场', config });
   const disk = fs.readFileSync(path.join(f.home, 'codehub.json'), 'utf8');
-  assert.doesNotMatch(disk, /source-only-secret|source-only-key|old-code|source-remote/);
+  assert.doesNotMatch(disk, /source-only-secret|source-only-key|old-code|source-remote|unique title/);
   await f.restart();
   assert.deepEqual(await call('GET', base), [item]);
-  assert.deepEqual(await call('GET', `${base}/${item.id}`), { ...item, config });
-  // A deleted group must never silently turn a restricted preset into "everyone".
+  assert.deepEqual(await call('GET', `${base}/${item.id}`), item);
+  // renaming keeps the settings; names stay unique ignoring case
+  const other = await call('POST', base, { name: 'Other', config: example });
+  await call('PUT', `${base}/${item.id}`, { name: ' other ' }, 409);
+  const renamed = await call('PUT', `${base}/${item.id}`, { name: '晚场' });
+  assert.deepEqual(renamed, { ...item, name: '晚场' });
+  // a deleted tag disappears from the preset; a deleted group must never silently open it to everyone
+  await call('DELETE', `/api/admin/contest-tags/${tag.id}`);
+  assert.deepEqual((await call('GET', `${base}/${item.id}`)).config.tags, []);
   await call('DELETE', `/api/admin/groups/${group.id}`);
   await call('GET', `${base}/${item.id}`, undefined, 409);
-  assert.deepEqual(await call('GET', base), [item]);
   await call('DELETE', `${base}/${item.id}`); await f.restart();
-  assert.deepEqual(await call('GET', base), []);
+  assert.deepEqual((await call('GET', base)).map(p => p.id), [other.id]);
   await call('GET', `${base}/${item.id}`, undefined, 404);
+});
+
+test('presets saved by 0.1.16 still load, without their problems and with the newer settings left to the contest', async t => {
+  const { app, call } = await fixture(t);
+  const old = { startClock: '07:40', durationMinutes: 270, earlyMinutes: 10, strict: true, problems: [{ name: 'sort', title: '双栈排序' }], groups: [], subFolder: false, folderFormat: '{username}' };
+  app.ctx.data.contestPresets = [{ id: 'legacy', name: '模拟赛', config: old }];
+  const { problems, ...rest } = old;
+  assert.deepEqual(await call('GET', base), [{ id: 'legacy', name: '模拟赛', config: rest }]);
+  assert.deepEqual((await call('GET', `${base}/legacy`)).config, rest);
 });
 
 test('invalid or duplicate presets do not change the list; preset routes require an admin and authenticated writes', async t => {
   const { call, login } = await fixture(t);
-  const draft = { name: 'Round', config: { ...example, problems: [] } };
+  const draft = { name: 'Round', config: example };
   const item = await call('POST', base, draft);
   await call('POST', base, { ...draft, name: ' round ' }, 409);
   await call('POST', base, { ...draft, name: ' ' }, 400);
-  for (const patch of [{ startClock: '24:99' }, { durationMinutes: 0 }, { earlyMinutes: -1 }, { strict: 'false' }, { groups: [999] },
-    { folderFormat: '{bad}' }, { problems: [{ name: 'a' }, { name: 'A' }] }]) {
+  for (const patch of [{ startClock: '24:99' }, { durationMinutes: 0 }, { earlyMinutes: -1 }, { strict: 'false' }, { groups: [999] }, { tags: ['missing'] },
+    { folderFormat: '{bad}' }, { downZipReleaseMinutes: 20 }, { passwordReleaseMinutes: 6 }, { downZipReleaseMinutes: undefined }, { passwordReleaseMinutes: 1.5 }]) {
     await call('POST', base, { name: 'Bad', config: { ...example, ...patch } }, 400);
   }
   await call('POST', '/api/admin/users/import', { text: 'student,p' });
   const student = await login('student', 'p');
   for (const [cookie, status] of [['', 401], [student, 403]]) {
-    for (const [method, route, body] of [['GET', base], ['GET', `${base}/${item.id}`], ['POST', base, draft], ['DELETE', `${base}/${item.id}`]]) {
+    for (const [method, route, body] of [['GET', base], ['GET', `${base}/${item.id}`], ['POST', base, draft], ['PUT', `${base}/${item.id}`, { name: 'x' }], ['DELETE', `${base}/${item.id}`]]) {
       await call(method, route, body, status, cookie);
     }
   }
@@ -78,19 +92,20 @@ test('invalid or duplicate presets do not change the list; preset routes require
   assert.deepEqual(await call('GET', base), [item]);
 });
 
-test('a persistence failure cannot leave an unsaved preset or lose an existing preset', async t => {
+test('a persistence failure cannot leave an unsaved, renamed or deleted preset', async t => {
   const { app, call } = await fixture(t);
   const item = await call('POST', base, { name: 'Good', config: example });
   const flush = app.ctx.store.flush;
   try {
     app.ctx.store.flush = () => { throw Error('fixture storage unavailable'); };
     await call('POST', base, { name: 'Unwritten', config: example }, 500);
+    await call('PUT', `${base}/${item.id}`, { name: 'Renamed' }, 500);
     await call('DELETE', `${base}/${item.id}`, undefined, 500);
   } finally { app.ctx.store.flush = flush; }
   assert.deepEqual(await call('GET', base), [item]);
 });
 
-test('saving a loaded preset protects a submission received after the editor was opened', async t => {
+test('saving an edit that removes problems keeps a submission received after the editor was opened', async t => {
   const { app, call, login } = await fixture(t);
   const c = await call('POST', '/api/admin/contests', { name: 'round', startTime: Date.now() + 60000, endTime: Date.now() + 3600000, problems: [{ name: 'old' }] });
   const endpoint = '/api/admin/contests/' + c.id;
