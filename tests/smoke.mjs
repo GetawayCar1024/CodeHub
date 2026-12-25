@@ -74,7 +74,7 @@ async function waitFor(what, fn, timeout = 60000) {
 try {
   const admin = client();
   const st = await admin('GET', '/api/status');
-  assert.equal(st.version, '0.1.18');
+  assert.equal(st.version, '0.1.19');
   assert.equal(st.user, null);
 
   step('admin login, CSRF header');
@@ -177,13 +177,14 @@ try {
   const AC = '#include <cstdio>\nint main(){freopen("aplusb.in","r",stdin);freopen("aplusb.out","w",stdout);long long a,b;scanf("%lld%lld",&a,&b);printf("%lld\\n",a+b);}\n';
   const WA = AC.replace('a+b', 'a+b+(a==2)');
 
-  step('times cannot be set to the past');
-  assert.equal((await admin('POST', '/api/admin/contests', { name: 'past', startTime: now - 2 * 3600000, endTime: now + 3600000, problems: [{ name: 'a' }] }, { expect: 400 })).error, '开始时间不能早于当前时间');
-  assert.equal((await admin('PUT', '/api/admin/contests/' + A.id, { startTime: now - 2 * 3600000 }, { expect: 400 })).error, '开始时间不能早于当前时间');
+  step('a contest may start in the past (it is then already running)');
+  const started = await admin('POST', '/api/admin/contests', { name: 'past', startTime: now - 2 * 3600000, endTime: now + 3600000, problems: [{ name: 'a' }] });
+  assert.equal(started.phase, 'running');
+  await admin('DELETE', '/api/admin/contests/past');
 
   step('contest running: submit, resubmit, view source');
   setTimes(A.id, Date.now() - 10 * 60000, Date.now() + 120000); // as if it had started 10 minutes ago
-  // a running contest keeps its (past) start time; the end can be moved, but not into the past
+  // a running contest keeps its (past) start time; the end can be moved, but not before the start
   await admin('PUT', '/api/admin/contests/' + A.id, { startTime: app.ctx.contest(A.id).startTime, endTime: Date.now() + 120000 });
   assert.equal((await admin('PUT', '/api/admin/contests/' + A.id, { endTime: Date.now() - 15 * 60000 }, { expect: 400 })).error, '结束时间须晚于开始时间');
   cd = await u1('GET', '/api/contests/' + A.id);

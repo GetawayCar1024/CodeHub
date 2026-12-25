@@ -378,6 +378,7 @@ async function route() {
       if (a === 'page') return await renderAdminContests(Math.max(1, Number.parseInt(b, 10) || 1));
       if (a === 'statistics') return await renderStatistics(hashList(query, 'contests'), hashList(query, 'group')[0] ?? '');
       if (a === 'tags') return await renderTags();
+      if (a === 'presets' && b) return await renderPresetForm(b === 'new' ? null : b);
       if (a === 'presets') return await renderPresets();
       if (a === 'new') return await renderContestForm(null);
       if (a === 'c' && c === 'edit') return await renderContestForm(b);
@@ -1003,7 +1004,7 @@ async function renderContestForm(id) {
       if (!Number.isFinite(new Date(end).getTime())) throw Error('载入后结束时间无效，请检查开始日期');
       f.startTime = start; f.endTime = end;
       startInput.value = toLocalInput(start); endInput.value = toLocalInput(end);
-      if (start < Math.floor(now() / 60000) * 60000) notes.push('这一天的开赛时刻已过，请调整日期。');
+      if (start < Math.floor(now() / 60000) * 60000) notes.push('这一天的开赛时刻已过，保存后比赛按此时间进行；如需改期请调整日期。');
     }
     for (const [key, el] of [['earlyMinutes', earlyInput], ['downZipReleaseMinutes', zipInput], ['passwordReleaseMinutes', passwordInput]])
       if (cfg[key] !== undefined) { f[key] = cfg[key]; el.value = cfg[key]; }
@@ -1112,6 +1113,11 @@ async function renderContestForm(id) {
     if (f.earlyMinutes < f.downZipReleaseMinutes || f.downZipReleaseMinutes < f.passwordReleaseMinutes)
       return toast('须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（开赛前分钟数）', true);
     if (contest?.over && f.endTime > now() && !(await confirmBox('重新开放比赛', '结束时间晚于现在，保存后选手可以继续进入和提交。', '保存')))
+      return;
+    if (contest && !contest.over && now() >= contest.startTime && f.endTime <= now() && f.endTime !== contest.endTime
+      && !(await confirmBox('结束比赛', '结束时间早于现在，保存后比赛立即结束（延时的选手按各自的延时计算）。', '保存', true)))
+      return;
+    if (!contest && f.startTime < now() && f.endTime > now() && !(await confirmBox('立即开始', '开始时间早于现在，保存后比赛立即开始。', '保存')))
       return;
     const body = {
       name: (f.name || '').trim(), title: f.title, startTime: f.startTime, endTime: f.endTime,
@@ -1234,7 +1240,7 @@ async function renderBoard(id) {
         h('th', { class: 'cell' }, '提前结束'), h('th', { class: 'cell' }, '延时'))),
       h('tbody', null, rows.map((r) => h('tr', { 'data-user': r.username, class: r.joinedAt ? '' : 'absent' },
         h('td', { class: 'pick' }, h('input', { type: 'checkbox', 'data-pick': r.id, 'aria-label': '选择 ' + r.username,
-          checked: picked.has(r.id), disabled: !r.canExtend, title: r.canExtend ? '' : '已结束比赛，不能修改延时', onmousedown: noShiftSelect,
+          checked: picked.has(r.id), disabled: !r.canExtend, title: r.canExtend ? '' : '不在参赛分组中，不能延时', onmousedown: noShiftSelect,
           onclick: (e) => { anchor = rangeToggle(picked, rows.filter(x => x.canExtend).map(x => x.id), anchor, r.id, e.shiftKey); render(); } })),
         h('td', { class: 'mono' }, r.username, r.joinedAt ? null : h('span', { class: 'muted small', title: '尚未确认参加' }, ' 未参加'),
           r.folder && r.folder !== r.username && r.folder !== r.realName ? h('div', { class: 'muted small', 'data-folder': r.id, title: '导出和 LemonServer 中的文件夹名' }, r.folder) : null,
@@ -1316,8 +1322,11 @@ async function renderBoard(id) {
       const value = Number(minutes.value);
       if (minutes.value === '' || !Number.isInteger(value) || value < 0 || value > 10080) { preview.textContent = '请输入 0–10080 的整数分钟，0 表示不延时'; return; }
       const end = c.endTime + value * 60000;
-      const early = list.filter((r) => value < (r.extraMinutes || 0) && end <= now());
-      preview.textContent = `结束时间改为 ${fmtTime(end)}` + (early.length ? `；${early.map((r) => r.username).join('、')} 缩短后将早于当前时间，不能保存` : '');
+      const early = list.filter((r) => value < (r.extraMinutes || 0) && now() < r.endTime && end <= now());
+      const reopened = end > now() ? list.filter((r) => r.endTime <= now()) : [];
+      preview.textContent = `结束时间改为 ${fmtTime(end)}` + (early.length ? `；${early.map((r) => r.username).join('、')} 正在比赛，缩短后将早于当前时间，不能保存` : '')
+        + (reopened.length ? `；${reopened.length === list.length ? '' : reopened.map((r) => r.username).join('、') + ' '}已结束，保存后可以继续提交` : '')
+        + (list.some((r) => r.finishedAt) ? '；已提前结束的选手须先撤销提前结束才能提交' : '');
     };
     minutes.addEventListener('input', update);
     update();
@@ -1327,7 +1336,7 @@ async function renderBoard(id) {
         ? `当前延时 ${one.extraMinutes || 0} 分钟，结束于 ${fmtTime(one.endTime)}。`
         : `当前延时：${current.length === 1 ? current[0] + ' 分钟' : current.sort((x, y) => x - y).join('、') + ' 分钟不等'}。`),
       preview,
-      h('div', { class: 'muted small' }, '设为总延时（不是在原有基础上增加），可以减少，但结束时间须晚于现在。')), [
+      h('div', { class: 'muted small' }, '设为总延时（不是在原有基础上增加），可以减少；比赛或延时结束后也可以延时。正在比赛的选手缩短后，结束时间须晚于现在。')), [
       { label: '取消' }, { label: '保存延时', primary: true, onClick: async () => {
         const value = Number(minutes.value);
         if (minutes.value === '' || !Number.isInteger(value) || value < 0 || value > 10080) { toast('请输入 0–10080 的整数分钟', true); return false; }

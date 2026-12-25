@@ -55,25 +55,28 @@ test('extra time applies only to the selected contestant, including deadlines an
   assert.equal((await alice('GET', publicBase)).phase, 'ended');
 }));
 
-test('extensions accumulate only while a contestant has not finished, and survive persistence', async t => fixture(t, async ({ app, home, admin, alice, bob, c, uid, start, end, clock, base, publicBase }) => {
+test('extra time can also be given after finishing early or after the contest or extra time is over, and survives persistence', async t => fixture(t, async ({ app, home, admin, alice, bob, c, uid, start, end, clock, base, publicBase }) => {
   clock(start + 1);
   await alice('POST', publicBase + '/finish');
-  await admin('PUT', base + '/extensions/' + uid, { minutes: 20 }, 409);
-  await alice('POST', publicBase + '/submit', { problem: 'sum', code: 'x' }, 403);
-  await admin('DELETE', base + '/finished/' + uid);
   await admin('PUT', base + '/extensions/' + uid, { minutes: 20 });
+  await alice('POST', publicBase + '/submit', { problem: 'sum', code: 'x' }, 403); // finishing early still stops submissions
+  await admin('DELETE', base + '/finished/' + uid);
   clock(end + 5 * 60000);
   await admin('PUT', base + '/extensions/' + uid, { minutes: 30 });
   assert.equal((await alice('GET', publicBase)).endTime, end + 30 * 60000);
   assert.equal((await bob('GET', publicBase)).phase, 'ended');
   const bobId = app.ctx.data.users.find(user => user.username === 'bob').id;
-  await admin('PUT', base + '/extensions/' + bobId, { minutes: 30 }, 409);
+  await admin('PUT', base + '/extensions/' + bobId, { minutes: 30 });
+  assert.equal((await bob('GET', publicBase)).phase, 'running', 'extra time after the end reopens the contest for that contestant');
   const copy = createApp({ dataDir: home, log() {} });
   assert.equal(copy.ctx.contest(c.id).extraMinutes[uid], 30); copy.stop();
   clock(end + 30 * 60000);
-  await admin('PUT', base + '/extensions/' + uid, { minutes: 40 }, 409);
   assert.equal((await alice('GET', publicBase)).phase, 'ended');
-  assert.equal((await admin('GET', base + '/board')).rows.find(row => row.id === uid).extraMinutes, 30);
+  await admin('PUT', base + '/extensions/' + uid, { minutes: 40 });
+  assert.equal((await alice('GET', publicBase)).phase, 'running');
+  await admin('PUT', base + '/extensions/' + bobId, { minutes: 10 }, 200);
+  assert.equal((await bob('GET', publicBase)).phase, 'ended', 'reducing the extra time of a contestant whose time is up is allowed');
+  assert.ok((await admin('GET', base + '/board')).rows.every(row => row.canExtend));
   assert.equal(app.ctx.contest(c.id).endTime, end);
 }));
 
@@ -131,8 +134,8 @@ test('extra time is set directly, may be reduced only to a future deadline, and 
   assert.equal((await alice('GET', publicBase)).endTime, end + 11 * 60000);
   await admin('PUT', base + '/extensions/' + bobId, { minutes: 30 });
   await alice('POST', publicBase + '/finish');
-  await admin('POST', base + '/extensions', { ids: [uid, bobId], minutes: 40 }, 409);
-  assert.equal(c.extraMinutes[bobId], 30);
+  await admin('POST', base + '/extensions', { ids: [uid, bobId], minutes: 40 });
+  assert.deepEqual([c.extraMinutes[uid], c.extraMinutes[bobId]], [40, 40], 'a contestant who finished early can still be given extra time');
   for (const ids of [[], 'x', [99999]]) await admin('POST', base + '/extensions', { ids, minutes: 5 }, Array.isArray(ids) && ids.length ? 404 : 400);
   await alice('POST', base + '/extensions', { ids: [uid], minutes: 5 }, 403);
   clock(end + 12 * 60000);

@@ -635,10 +635,30 @@ try {
   await setField('input[aria-label=预设名称]', '晚场模板'); await clickText(`[data-preset="${preset.id}"] button`, '保存');
   await wait(`document.querySelector('[data-preset="${preset.id}"] .name')?.textContent==='晚场模板'`);
   assert.equal(app.ctx.data.contestPresets[0].name, '晚场模板');
-  await clickText(`[data-preset="${preset.id}"] button`, '删除'); await clickText('.overlay .modal-foot button', '删除');
-  await wait(`!document.querySelector('[data-preset]')`);
+  // edit the settings on their own page, like a contest
+  await evaluate(`document.querySelector('[data-edit-preset="${preset.id}"]').click()`);
+  await wait(`location.hash==='#/admin/presets/${preset.id}' && document.querySelector('input[name=presetName]')?.value==='晚场模板'`);
+  assert.equal(await evaluate(`document.querySelector('input[name=startClock]').value`), '23:30');
+  await setField('input[name=startClock]', '19:00', 'change'); await setField('input[name=durationMinutes]', '150');
+  await setField('input[name=folderFormat]', 'P{id:2}');
+  await evaluate(`document.querySelector('[data-save-preset-form]').click()`);
+  await wait(`location.hash==='#/admin/presets' && !!document.querySelector('[data-preset="${preset.id}"]')`);
+  assert.deepEqual([app.ctx.data.contestPresets[0].config.startClock, app.ctx.data.contestPresets[0].config.durationMinutes, app.ctx.data.contestPresets[0].config.folderFormat],
+    ['19:00', 150, 'P{id:2}']);
+  // and add one directly on the presets page
+  await evaluate(`document.querySelector('[data-new-preset]').click()`);
+  await wait(`location.hash==='#/admin/presets/new' && !!document.querySelector('input[name=presetName]')`);
+  await setField('input[name=presetName]', '页面新建');
+  await evaluate(`document.querySelector('[data-save-preset-form]').click()`);
+  await wait(`location.hash==='#/admin/presets' && document.querySelectorAll('[data-preset]').length===2`);
+  const added = app.ctx.data.contestPresets.find(p => p.name === '页面新建');
+  assert.deepEqual([added.config.startClock, added.config.durationMinutes, added.config.strict, added.config.groups], ['08:00', 240, true, []]);
+  for (const id of [preset.id, added.id]) {
+    await clickText(`[data-preset="${id}"] button`, '删除'); await clickText('.overlay .modal-foot button', '删除');
+    await wait(`!document.querySelector('[data-preset="${id}"]')`);
+  }
   assert.deepEqual(app.ctx.data.contestPresets, []);
-  console.log('PASS presets keep times, release times, groups and tags from the unsaved form, never problems or materials, and can be renamed and deleted');
+  console.log('PASS presets keep times, release times, groups and tags from the unsaved form, never problems or materials, and can be edited, added, renamed and deleted');
 
   // Contests that are over: the link only reads results; code ZIPs, stored results, tags, search and statistics.
   app.ctx.lemon.client.call = async (method, endpoint) => {

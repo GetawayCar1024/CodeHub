@@ -221,7 +221,8 @@ const durationText = minutes => minutes < 60 ? `${minutes} 分钟` : `${Math.flo
 
 async function renderPresets() {
   let [presets, groups, tags] = await Promise.all([api('GET', '/api/admin/contest-presets'), api('GET', '/api/admin/groups'), api('GET', '/api/admin/contest-tags')]);
-  const main = shell('presets', h('div', { class: 'page-head' }, h('h2', null, '预设')));
+  const main = shell('presets', h('div', { class: 'page-head' }, h('h2', null, '预设'),
+    h('div', { class: 'right' }, h('button', { class: 'primary', 'data-new-preset': '', onclick: () => go('#/admin/presets/new') }, '新建预设'))));
   main.classList.add('narrow');
   const list = h('div', { 'data-presets-page': '' });
   const names = (ids, all) => ids.map(id => all.find(x => x.id === id)?.name ?? '（已删除）');
@@ -236,6 +237,7 @@ async function renderPresets() {
         cfg.tags?.length ? '标签：' + names(cfg.tags, tags).join('、') : null, presetFolderText(cfg.folderFormat), cfg.subFolder ? '子文件夹' : null].filter(Boolean);
       put(el, h('div', { class: 'grow' }, h('div', { class: 'name' }, preset.name),
         h('div', { class: 'muted small' }, timing.join(' · ')), h('div', { class: 'muted small' }, other.join(' · '))),
+      h('button', { class: 'small', 'data-edit-preset': preset.id, onclick: () => go('#/admin/presets/' + enc(preset.id)) }, '编辑'),
       h('button', { class: 'small', onclick: rename }, '改名'),
       h('button', { class: 'small danger', onclick: remove }, '删除'));
     };
@@ -256,9 +258,138 @@ async function renderPresets() {
     return el;
   };
   const draw = () => put(list, presets.length ? h('div', { class: 'group' }, presets.map(presetRow))
-    : h('div', { class: 'card empty' }, '还没有预设。在新建或编辑比赛时点“存为预设”。'));
+    : h('div', { class: 'card empty' }, '还没有预设。点“新建预设”，或在新建、编辑比赛时点“存为预设”。'));
   append(main, list, h('div', { class: 'section-foot' }, '新建或编辑比赛时可以载入预设；预设不含题目、题包和 LemonServer 设置。'));
   draw();
+}
+
+// The settings of one preset, laid out like the contest editor. `id` is null for a new preset.
+async function renderPresetForm(id) {
+  const formHash = location.hash, adminSession = S.signIn;
+  const [presets, groups, tags] = await Promise.all([api('GET', '/api/admin/contest-presets'), api('GET', '/api/admin/groups'), api('GET', '/api/admin/contest-tags')]);
+  if (location.hash !== formHash || S.signIn !== adminSession) return;
+  const preset = id === null ? null : presets.find(p => p.id === id);
+  if (id !== null && !preset) throw Object.assign(Error('预设不存在'), { status: 404 });
+  const cfg = preset?.config ?? {};
+  const f = {
+    name: preset?.name ?? '', startClock: cfg.startClock ?? '08:00', durationMinutes: cfg.durationMinutes ?? 240,
+    earlyMinutes: cfg.earlyMinutes ?? 30, downZipReleaseMinutes: cfg.downZipReleaseMinutes ?? cfg.earlyMinutes ?? 30,
+    passwordReleaseMinutes: cfg.passwordReleaseMinutes ?? 0, strict: cfg.strict ?? true,
+    groups: (cfg.groups ?? []).filter(g => groups.some(x => x.id === g)), tags: (cfg.tags ?? []).filter(t => tags.some(x => x.id === t)),
+    subFolder: cfg.subFolder ?? false, folderFormat: cfg.folderFormat ?? '{name}',
+  };
+  const lostGroups = (cfg.groups ?? []).length - f.groups.length;
+  let saving = false;
+  const main = shell('presets', h('div', { class: 'page-head' },
+    h('h2', null, preset ? '编辑预设' : '新建预设'),
+    h('div', { class: 'right' },
+      h('button', { onclick: () => go('#/admin/presets') }, '取消'),
+      h('button', { class: 'primary', 'data-save-preset-form': '', onclick: () => save() }, '保存'))));
+  main.classList.add('narrow');
+  if (lostGroups) main.appendChild(h('div', { class: 'card warn-text small', style: { marginBottom: '16px' } },
+    `预设中有 ${lostGroups} 个参赛分组已删除，已去掉。${f.groups.length ? '' : '保存后将不限组别，'}请检查后保存。`));
+  const minuteInput = (key, label, attrs = {}) => h('input', { type: 'number', name: key, 'aria-label': label, min: 0, max: 10080, step: 1,
+    value: f[key], oninput: e => { f[key] = e.target.value === '' ? '' : Number(e.target.value); }, ...attrs });
+  const nameInput = h('input', { type: 'text', class: 'full', name: 'presetName', maxlength: 64, value: f.name, placeholder: '如：上午模拟赛', oninput: e => { f.name = e.target.value; } });
+  const clockInput = h('input', { type: 'time', name: 'startClock', 'aria-label': '开赛时刻', value: f.startClock, onchange: e => { f.startClock = e.target.value; } });
+  const durationHint = h('span', { class: 'muted' });
+  const showDuration = () => { durationHint.textContent = Number.isInteger(f.durationMinutes) && f.durationMinutes > 0 ? `分钟（${durationText(f.durationMinutes)}）` : '分钟'; };
+  const durationInput = minuteInput('durationMinutes', '比赛时长', { min: 1, max: null, oninput: e => { f.durationMinutes = e.target.value === '' ? '' : Number(e.target.value); showDuration(); } });
+  showDuration();
+  append(main, h('div', { class: 'section-title' }, '基本'),
+    h('div', { class: 'group' },
+      row('预设名称', nameInput),
+      row('开赛时刻', clockInput),
+      row('比赛时长', durationInput, durationHint),
+      row('严格模式', switchEl(f.strict, value => { f.strict = value; })),
+      row('提前进入', minuteInput('earlyMinutes', '提前进入时间'), h('span', { class: 'muted' }, '分钟（开赛前）'))),
+    h('div', { class: 'section-foot' }, '载入预设时，开赛时刻用于该场比赛的日期'));
+
+  const tagBox = h('div', { class: 'flex' });
+  const drawTags = () => put(tagBox, tags.map(t => h('button', { type: 'button', class: 'chip' + (f.tags.includes(t.id) ? ' on' : ''),
+    'aria-pressed': String(f.tags.includes(t.id)), onclick: () => { f.tags = f.tags.includes(t.id) ? f.tags.filter(x => x !== t.id) : [...f.tags, t.id]; drawTags(); } }, t.name)),
+    h('button', { type: 'button', class: 'chip add', 'data-new-tag': '', onclick: () => newTagDialog(tag => { tags.push(tag); f.tags.push(tag.id); drawTags(); }) }, '＋ 新标签'));
+  drawTags();
+  append(main, h('div', { class: 'section-title' }, '标签'), h('div', { class: 'card' }, tagBox));
+
+  const groupBox = h('div', { class: 'flex' });
+  const drawGroups = () => put(groupBox, groups.length ? groups.map(g => h('button', { type: 'button', class: 'chip' + (f.groups.includes(g.id) ? ' on' : ''),
+    'aria-pressed': String(f.groups.includes(g.id)), onclick: () => { f.groups = f.groups.includes(g.id) ? f.groups.filter(x => x !== g.id) : [...f.groups, g.id]; drawGroups(); previewFolders(); } }, g.name))
+    : h('span', { class: 'muted' }, '暂无分组'));
+  drawGroups();
+  append(main, h('div', { class: 'section-title' }, '参赛分组'), h('div', { class: 'card' }, groupBox),
+    h('div', { class: 'section-foot' }, '不选则所有用户都可参加'));
+
+  append(main, h('div', { class: 'section-title' }, '试题包'),
+    h('div', { class: 'group' },
+      row('down.zip 公开', minuteInput('downZipReleaseMinutes', 'down.zip 公开时间'), h('span', { class: 'muted' }, '分钟（开赛前）')),
+      row('密码公布', minuteInput('passwordReleaseMinutes', '密码公布时间'), h('span', { class: 'muted' }, '分钟（开赛前）'))),
+    h('div', { class: 'section-foot' }, '0 为开赛时，不得早于提前进入；题包和密码本身在比赛中设置'));
+
+  const named = { '{name}': '姓名', '{username}': '用户名' };
+  let customFolder = named[f.folderFormat] ? '' : f.folderFormat;
+  const examples = h('div', { class: 'folder-examples', 'aria-live': 'polite' });
+  const folderInput = h('input', { type: 'text', class: 'full mono', name: 'folderFormat', 'aria-label': '自定义文件夹名格式', placeholder: '如 te{id:3}st',
+    value: customFolder, oninput: e => { customFolder = f.folderFormat = e.target.value; previewFolders(); } });
+  const customRow = row('格式', folderInput);
+  customRow.classList.toggle('hidden', !!named[f.folderFormat]);
+  const folderMode = segmented([['{name}', '姓名'], ['{username}', '用户名'], ['custom', '自定义']], named[f.folderFormat] ? f.folderFormat : 'custom', v => {
+    f.folderFormat = v === 'custom' ? customFolder : v;
+    customRow.classList.toggle('hidden', v !== 'custom');
+    if (v === 'custom') folderInput.focus();
+    previewFolders();
+  });
+  let previewTimer, previewSerial = 0;
+  const previewFolders = (delay = 200) => {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(async () => {
+      if (!examples.isConnected) return;
+      const serial = ++previewSerial;
+      let r;
+      try { r = await api('POST', '/api/admin/folder-format/preview', { format: f.folderFormat, groups: f.groups, contest: null }, { noRedirect: true }); } catch { return; }
+      if (serial !== previewSerial || !examples.isConnected) return;
+      put(examples, r.examples.length ? h('span', { class: 'mono' }, r.examples.join('、') + '…') : null,
+        r.capacity ? h('span', { class: 'muted' }, `最多 ${r.capacity} 个编号，可参赛 ${r.eligible} 人`) : null,
+        r.error ? h('span', { class: 'danger-text' }, r.error) : null);
+    }, delay);
+  };
+  append(main, h('div', { class: 'section-title' }, '存储'),
+    h('div', { class: 'group' },
+      row('子文件夹', switchEl(f.subFolder, value => { f.subFolder = value; })),
+      row('文件夹名', folderMode), customRow, row('示例', examples)),
+    h('div', { class: 'section-foot' }, '预设不含题目、题包、解压密码和 LemonServer 设置'));
+  previewFolders(0);
+
+  if (preset) {
+    append(main, h('div', { class: 'section-title' }, '危险操作'),
+      h('div', { class: 'group' }, h('div', { class: 'row' }, h('div', { class: 'grow' }, '删除预设'),
+        h('button', { class: 'danger', onclick: async () => {
+          if (!await confirmBox('删除预设', `删除预设“${preset.name}”？用它创建的比赛不受影响。`, '删除', true)) return;
+          try { await api('DELETE', '/api/admin/contest-presets/' + enc(preset.id)); toast('已删除'); go('#/admin/presets'); } catch (error) { fail(error); }
+        } }, '删除'))));
+  }
+
+  async function save() {
+    if (saving) return;
+    if (!f.name.trim()) { nameInput.focus(); return toast('请填写预设名称', true); }
+    if (!/^\d\d:\d\d$/.test(f.startClock)) { clockInput.focus(); return toast('请填写开赛时刻', true); }
+    if (!Number.isInteger(f.durationMinutes) || f.durationMinutes < 1) { durationInput.focus(); return toast('比赛时长须为正整数分钟', true); }
+    const minutes = [f.earlyMinutes, f.downZipReleaseMinutes, f.passwordReleaseMinutes];
+    if (minutes.some(value => value === '' || !Number.isInteger(value) || value < 0 || value > 10080))
+      return toast('进入和公开时间须填写 0–10080 的整数分钟数', true);
+    if (f.earlyMinutes < f.downZipReleaseMinutes || f.downZipReleaseMinutes < f.passwordReleaseMinutes)
+      return toast('须满足：提前进入 ≥ down.zip 公开 ≥ 密码公布（开赛前分钟数）', true);
+    const { name, ...config } = f;
+    saving = true;
+    try {
+      const body = { name: name.trim(), config };
+      if (preset) await api('PUT', '/api/admin/contest-presets/' + enc(preset.id), body);
+      else await api('POST', '/api/admin/contest-presets', body);
+      toast('已保存');
+      go('#/admin/presets');
+    } catch (error) { fail(error); } finally { saving = false; }
+  }
+  nameInput.focus();
 }
 
 // ============================================================ LemonServer results and code

@@ -59,8 +59,11 @@ export function setupContestPresets(adminRoute, ctx, groupIds) {
     persist([...data.contestPresets, preset]);
     return presetJson(preset);
   });
+  // {name} renames; {name, config} also replaces the settings (edited on the presets page)
   adminRoute('PUT', base + '/:id', async (req, res, p) => {
-    const old = find(p.id), preset = { ...old, name: validName(await readJson(req), old) };
+    const old = find(p.id), body = await readJson(req);
+    const preset = { ...old, name: validName(body, old) };
+    if (body.config !== undefined) preset.config = presetConfig(body.config, data, groupIds);
     persist(data.contestPresets.map(item => item === old ? preset : item));
     return presetJson(preset);
   });

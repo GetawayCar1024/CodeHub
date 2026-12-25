@@ -402,12 +402,8 @@ export function setupAdminRoutes(router, ctx) {
       const e = toMs(body.endTime ?? c.endTime);
       if (!Number.isFinite(s) || !Number.isFinite(e)) fail(400, '请设置开始和结束时间');
       if (e <= s) fail(400, '结束时间须晚于开始时间');
-      // Past contests can be recorded and corrected. One that is still to come cannot start in the past,
-      // and a running one cannot be ended by setting its end into the past.
-      const now = Date.now(), minute = Math.floor(now / 60000) * 60000;
-      const running = !isNew && now >= c.startTime && now < lastEnd(c, data.users);
-      if (e > now && (isNew || s !== c.startTime) && s < minute) fail(400, '开始时间不能早于当前时间');
-      if (running && e !== c.endTime && e < minute) fail(400, '结束时间不能早于当前时间');
+      // Any times are accepted: past contests are recorded, a contest may start right away (or already
+      // be under way), and a running one may be ended early by moving its end.
       next.startTime = s;
       next.endTime = e;
     }
@@ -639,7 +635,7 @@ export function setupAdminRoutes(router, ctx) {
       return { id: u.id, username: u.username, realName: u.realName, groups: u.groups || [], cells, total, finishedAt: data.finished[c.id]?.[u.id] ?? null,
         joinedAt: joinedAt(data, c, u.id), folder, folderError: folders.errors.get(String(u.id)) ?? null,
         extraMinutes: extraMinutes(c, u.id), endTime: contestantEnd(c, u.id),
-        canExtend: allowedFor(c, u) && !data.finished[c.id]?.[u.id] && Date.now() < contestantEnd(c, u.id) };
+        canExtend: allowedFor(c, u) };
     });
     return {
       contest: contestJson(c),
@@ -654,15 +650,15 @@ export function setupAdminRoutes(router, ctx) {
   });
 
   // Extra time: `minutes` is the contestant's total extra time (it replaces the previous value, so it
-  // can also be reduced). A reduced deadline must still be in the future. All or none are changed.
+  // can also be reduced). Also after the contest or the extra time is over, which reopens it for them.
+  // Only a contestant who is still writing cannot be ended by a reduction. All or none are changed.
   const setExtraTime = (c, users, minutes) => {
     if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080) fail(400, '延时须为 0–10080 的整数分钟');
     const now = Date.now(), changed = [];
     for (const user of users) {
       if (user.role === 'admin' || !allowedFor(c, user)) fail(400, `${user.username} 不能参加该比赛`);
-      if (data.finished[c.id]?.[user.id] || now >= contestantEnd(c, user.id)) fail(409, `${user.username} 已结束比赛，不能再修改延时`);
       if (minutes === extraMinutes(c, user.id)) continue;
-      if (minutes < extraMinutes(c, user.id) && c.endTime + minutes * 60000 <= now)
+      if (minutes < extraMinutes(c, user.id) && now < contestantEnd(c, user.id) && c.endTime + minutes * 60000 <= now)
         fail(400, `${user.username} 缩短后的结束时间须晚于当前时间`);
       changed.push(user);
     }

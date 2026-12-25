@@ -92,6 +92,19 @@ test('invalid or duplicate presets do not change the list; preset routes require
   assert.deepEqual(await call('GET', base), [item]);
 });
 
+test('a preset’s settings can be edited on the presets page; an invalid edit changes nothing', async t => {
+  const f = await fixture(t), { call } = f;
+  const group = await call('POST', '/api/admin/groups', { name: '普及组' });
+  const item = await call('POST', base, { name: 'Round', config: example });
+  const config = { ...example, startClock: '08:30', durationMinutes: 210, strict: true, groups: [group.id], subFolder: false, folderFormat: '{username}' };
+  const edited = await call('PUT', `${base}/${item.id}`, { name: 'Morning', config: { ...config, problems: [{ name: 'never' }] } });
+  assert.deepEqual(edited, { id: item.id, name: 'Morning', config });
+  await call('PUT', `${base}/${item.id}`, { name: 'Morning', config: { ...config, durationMinutes: 0 } }, 400);
+  await call('PUT', `${base}/${item.id}`, { name: 'Changed', config: { ...config, groups: [999] } }, 400);
+  await f.restart();
+  assert.deepEqual(await call('GET', `${base}/${item.id}`), edited);
+});
+
 test('a persistence failure cannot leave an unsaved, renamed or deleted preset', async t => {
   const { app, call } = await fixture(t);
   const item = await call('POST', base, { name: 'Good', config: example });
