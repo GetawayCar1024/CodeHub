@@ -639,6 +639,8 @@ try {
   await evaluate(`document.querySelector('[data-edit-preset="${preset.id}"]').click()`);
   await wait(`location.hash==='#/admin/presets/${preset.id}' && document.querySelector('input[name=presetName]')?.value==='晚场模板'`);
   assert.equal(await evaluate(`document.querySelector('input[name=startClock]').value`), '23:30');
+  assert.equal(await evaluate(`(()=>{const look=s=>{const c=getComputedStyle(document.querySelector(s));return [c.height,c.backgroundColor,c.borderRadius,c.borderTopWidth,c.borderTopColor,c.fontSize,c.paddingLeft].join('|');};
+    return look('input[name=startClock]')===look('input[name=durationMinutes]');})()`), true, 'the start time field looks like the other fields');
   await setField('input[name=startClock]', '19:00', 'change'); await setField('input[name=durationMinutes]', '150');
   await setField('input[name=folderFormat]', 'P{id:2}');
   await evaluate(`document.querySelector('[data-save-preset-form]').click()`);

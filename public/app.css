@@ -19,7 +19,7 @@
   --overlay: rgba(0, 0, 0, 0.32);
   --r: 10px;
   --r-sm: 7px;
-  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "Courier New", "PingFang SC", "Microsoft YaHei", monospace;
   color-scheme: light;
 }
 
@@ -189,7 +189,7 @@ button.plain:hover { background: var(--fill); }
 button.small, .btn.small { height: 26px; padding: 0 10px; font-size: 13px; }
 button:disabled, .btn.disabled { opacity: 0.4; cursor: default; pointer-events: none; }
 
-input:not([type]), input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], input[type="search"], select, textarea {
+input:not([type]), input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], input[type="time"], input[type="search"], select, textarea {
   height: 34px;
   padding: 0 10px;
   border: 0.5px solid var(--sep);
